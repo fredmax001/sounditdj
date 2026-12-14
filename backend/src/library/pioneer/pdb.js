@@ -47,6 +47,54 @@ export const TABLE_TYPES = Object.freeze({
 
 const TRACK_ROW_SIZE = 0x5e + 21 * 2
 
+/** Standard Pioneer DeviceSQL Table 16 (COLUMNS) definitions required by CDJ/XDJ browse menus. */
+export const PDB_COLUMNS = Object.freeze([
+  { id: 1, code: 0x0080, name: 'GENRE' },
+  { id: 2, code: 0x0081, name: 'ARTIST' },
+  { id: 3, code: 0x0082, name: 'ALBUM' },
+  { id: 4, code: 0x0083, name: 'TRACK' },
+  { id: 5, code: 0x0084, name: 'BPM' },
+  { id: 6, code: 0x0085, name: 'RATING' },
+  { id: 7, code: 0x0086, name: 'YEAR' },
+  { id: 8, code: 0x0087, name: 'REMIXER' },
+  { id: 9, code: 0x0088, name: 'LABEL' },
+  { id: 10, code: 0x0089, name: 'ORIGINAL ARTIST' },
+  { id: 11, code: 0x008a, name: 'KEY' },
+  { id: 12, code: 0x008b, name: 'DATE ADDED' },
+  { id: 13, code: 0x008c, name: 'CUE' },
+  { id: 14, code: 0x008d, name: 'COLOR' },
+  { id: 15, code: 0x008e, name: 'FOLDER' },
+  { id: 16, code: 0x008f, name: 'SEARCH' },
+  { id: 17, code: 0x0090, name: 'TIME' },
+  { id: 18, code: 0x0091, name: 'BITRATE' },
+  { id: 19, code: 0x0092, name: 'FILENAME' },
+  { id: 20, code: 0x0093, name: 'PLAY COUNT' },
+  { id: 21, code: 0x0094, name: 'HOT CUE BANK' },
+  { id: 22, code: 0x0095, name: 'HISTORY' },
+  { id: 23, code: 0x0096, name: 'PLAYLIST' },
+  { id: 24, code: 0x0097, name: 'ALL' },
+  { id: 25, code: 0x0098, name: 'TRACKS' },
+  { id: 26, code: 0x0099, name: 'DEFAULT' },
+])
+
+/** Build a Table 16 (COLUMNS) row using Rekordbox UTF-16LE U+FFFA..U+FFFB markers. */
+function buildColumnRow(col) {
+  const fixed = Buffer.alloc(4)
+  fixed.writeUInt16LE(col.id, 0)
+  fixed.writeUInt16LE(col.code, 2)
+  const wrapped = `\ufffa${col.name}\ufffb`
+  const utf16 = Buffer.from(wrapped, 'utf16le')
+  const strBuf = Buffer.alloc(4 + utf16.length)
+  strBuf[0] = 0x90
+  strBuf.writeUInt16LE(utf16.length + 4, 1)
+  strBuf[3] = 0
+  utf16.copy(strBuf, 4)
+  const combined = Buffer.concat([fixed, strBuf])
+  const padded = Buffer.alloc(align(combined.length, 4))
+  combined.copy(padded, 0)
+  return padded
+}
+
 /** Rekordbox's fixed color-label palette. */
 export const PDB_COLORS = Object.freeze([
   { id: 1, name: 'Pink', hex: '#FF007F', rgb: [255, 0, 127] },
@@ -311,7 +359,7 @@ export function buildTrackRow(track, options = {}) {
   // the offset table cannot overwrite the first encoded strings.
   const fixed = Buffer.alloc(0x5e + 21 * 2)
   fixed.writeUInt16LE(0x24, 0)
-  fixed.writeUInt16LE(0, 2)
+  fixed.writeUInt16LE(((track.slot || 0) * 0x20) & 0xffff, 2)
   fixed.writeUInt32LE(0x000c0700, 4)
   fixed.writeUInt32LE(clamp(toInt(track.sampleRate, 44100), 0, 0xffffffff), 8)
   fixed.writeUInt32LE(track.composerId || 0, 0x0c)
@@ -572,20 +620,8 @@ function buildSentinelPage({ index, type, nextPage, dataPageIndices }) {
     rowCount: 0,
   })
 
-  if (type === TABLE_TYPES.TRACKS) {
-    // t00 uses the older index shape without the 0x03ffffff magic.
-    page.writeUInt32LE(index, 0x28)
-    page.writeUInt32LE(nextPage, 0x2c)
-    page.writeUInt32LE(1, 0x30)
-    page.writeUInt32LE(1, 0x34)
-    page.writeUInt16LE(0, 0x38)
-    page.writeUInt16LE(0, 0x3a)
-    entries.forEach((pageIndex, entryIndex) => {
-      page.writeUInt32LE((pageIndex * 8) >>> 0, 0x3c + entryIndex * 4)
-    })
-    return page
-  }
-
+  // Write consistent index header and 0x1ffffff8 empty-slot sentinels for ALL tables (including TRACKS)
+  // so XDJ-RX3 / CDJ-3000 never misinterpret zeroed slots as Page 0 pointers.
   page.writeUInt32LE(index, 0x28)
   page.writeUInt32LE(nextPage, 0x2c)
   page.writeUInt32LE(0x03ffffff, 0x30)
@@ -724,15 +760,16 @@ export function preparePdb(library, options = {}) {
     const row = {
       id,
       parentId,
+      rawParentId: playlist.parentId || null,
       sortOrder,
       isFolder: Boolean(playlist.isFolder),
       name: sanitizeText(playlist.name || (playlist.isFolder ? 'Folder' : 'Playlist')),
       source: playlist,
     }
     playlistRows.push(row)
-    playlistLookup.set(String(playlist.sourceId || ''), id)
-    playlistLookup.set(String(playlist.id || ''), id)
-    playlistLookup.set(String(playlist.name || ''), id)
+    if (playlist.sourceId != null) playlistLookup.set(String(playlist.sourceId), id)
+    if (playlist.id != null) playlistLookup.set(String(playlist.id), id)
+    if (playlist.name) playlistLookup.set(String(playlist.name), id)
 
     const children = Array.isArray(playlist.children) ? playlist.children : []
     let childSort = 0
@@ -770,6 +807,16 @@ export function preparePdb(library, options = {}) {
     createPlaylist(playlist, 0, rootSort++)
   }
 
+  // Second pass: resolve flat `parentId` references when playlists are not pre-nested in `.children`.
+  for (const row of playlistRows) {
+    if (row.parentId === 0 && row.rawParentId != null) {
+      const resolvedParent = playlistLookup.get(String(row.rawParentId))
+      if (resolvedParent && resolvedParent !== row.id) {
+        row.parentId = resolvedParent
+      }
+    }
+  }
+
   return {
     tracks: pdbTrackRows,
     trackById,
@@ -790,7 +837,7 @@ export function preparePdb(library, options = {}) {
 
 function buildTableRows(prepared) {
   const rows = new Map()
-  rows.set(TABLE_TYPES.TRACKS, prepared.tracks.map((track) => buildTrackRow(track)))
+  rows.set(TABLE_TYPES.TRACKS, prepared.tracks.map((track, idx) => buildTrackRow({ ...track, slot: idx })))
   rows.set(TABLE_TYPES.GENRES, prepared.genres.map(buildGenreRow))
   rows.set(TABLE_TYPES.ARTISTS, prepared.artists.map(buildArtistRow))
   rows.set(TABLE_TYPES.ALBUMS, prepared.albums.map(buildAlbumRow))
@@ -799,6 +846,7 @@ function buildTableRows(prepared) {
   rows.set(TABLE_TYPES.COLORS, PDB_COLORS.map(buildColorRow))
   rows.set(TABLE_TYPES.PLAYLIST_TREE, prepared.playlists.map(buildPlaylistRow))
   rows.set(TABLE_TYPES.PLAYLIST_ENTRIES, prepared.entries.map(buildPlaylistEntryRow))
+  rows.set(TABLE_TYPES.COLUMNS, PDB_COLUMNS.map(buildColumnRow))
 
   // Runtime row page: newest id is the song count for older players.
   const trackCount = prepared.tracks.length

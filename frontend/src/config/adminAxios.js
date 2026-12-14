@@ -39,6 +39,9 @@ adminApi.interceptors.response.use(
   (error) => {
     if (error?.response?.status === 401) {
       clearAdminToken()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('admin-unauthorized'))
+      }
     }
 
     console.error('Admin API Error:', error.response?.data || error.message)

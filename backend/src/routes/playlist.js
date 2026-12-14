@@ -2,6 +2,7 @@ import express from 'express'
 import { v4 as uuidv4 } from 'uuid'
 import path from 'path'
 import fs from 'fs-extra'
+import { fileURLToPath } from 'url'
 
 import {
   ValidationError,
@@ -11,6 +12,9 @@ import {
   assertUUID,
   sendValidationError,
 } from '../security/validation.js'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
 
 const router = express.Router()
 
@@ -79,6 +83,22 @@ router.get('/list', async (req, res) => {
   }
 })
 
+router.get('/folders', async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const userId = req.user.id
+
+    const folders = await db
+      .prepare('SELECT * FROM playlist_folders WHERE user_id = ? ORDER BY created_at DESC')
+      .all(userId)
+
+    res.json({ folders })
+  } catch (error) {
+    console.error('List folders error:', error)
+    res.status(500).json({ error: 'Failed to list folders' })
+  }
+})
+
 router.get('/:id', async (req, res) => {
   try {
     assertUUID(req.params.id, 'id')
@@ -138,21 +158,38 @@ router.put('/update', async (req, res) => {
     const id = req.body.id
     const name = assertString(req.body.name, 'name', { min: 1, max: 120 })
     const description = assertOptionalString(req.body.description, 'description', { max: 400 })
+    const hasFolderId = Object.prototype.hasOwnProperty.call(req.body, 'folderId')
+    let folderId = null
+    if (hasFolderId && req.body.folderId !== null && req.body.folderId !== '') {
+      assertUUID(req.body.folderId, 'folderId')
+      folderId = req.body.folderId
+    }
 
     const db = req.app.locals.db
     const userId = req.user.id
 
-    const result = await db
-      .prepare(
-        `UPDATE playlists
-         SET name = ?, description = ?, updated_at = CURRENT_TIMESTAMP
-         WHERE id = ? AND user_id = ?`
-      )
-      .run(name, description || '', id, userId)
-
-    if (!result.changes) {
+    const existing = await db.prepare('SELECT * FROM playlists WHERE id = ? AND user_id = ?').get(id, userId)
+    if (!existing) {
       return res.status(404).json({ error: 'Playlist not found' })
     }
+
+    if (folderId) {
+      const folder = await db.prepare('SELECT id FROM playlist_folders WHERE id = ? AND user_id = ?').get(folderId, userId)
+      if (!folder) {
+        return res.status(404).json({ error: 'Folder not found' })
+      }
+    }
+
+    const nextDescription = req.body.description !== undefined ? (description || '') : existing.description
+    const nextFolderId = hasFolderId ? folderId : existing.folder_id
+
+    await db
+      .prepare(
+        `UPDATE playlists
+         SET name = ?, description = ?, folder_id = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND user_id = ?`
+      )
+      .run(name, nextDescription, nextFolderId, id, userId)
 
     const playlist = await db.prepare('SELECT * FROM playlists WHERE id = ? AND user_id = ?').get(id, userId)
 
@@ -178,10 +215,19 @@ router.delete('/delete/:id', async (req, res) => {
     const db = req.app.locals.db
     const userId = req.user.id
 
-    const result = await db.prepare('DELETE FROM playlists WHERE id = ? AND user_id = ?').run(id, userId)
-
-    if (!result.changes) {
+    const existing = await db.prepare('SELECT id FROM playlists WHERE id = ? AND user_id = ?').get(id, userId)
+    if (!existing) {
       return res.status(404).json({ error: 'Playlist not found' })
+    }
+
+    await db.exec('BEGIN')
+    try {
+      await db.prepare('DELETE FROM playlist_tracks WHERE playlist_id = ?').run(id)
+      await db.prepare('DELETE FROM playlists WHERE id = ? AND user_id = ?').run(id, userId)
+      await db.exec('COMMIT')
+    } catch (txErr) {
+      await db.exec('ROLLBACK').catch(() => {})
+      throw txErr
     }
 
     res.json({ message: 'Playlist deleted successfully' })
@@ -215,6 +261,13 @@ router.post('/add-track', async (req, res) => {
       return res.status(404).json({ error: 'Track not found' })
     }
 
+    const already = await db
+      .prepare('SELECT position FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?')
+      .get(playlistId, trackId)
+    if (already) {
+      return res.json({ message: 'Track already in playlist', alreadyPresent: true, position: already.position })
+    }
+
     const result = await db
       .prepare(
         `SELECT MAX(position) AS maxPos
@@ -227,12 +280,12 @@ router.post('/add-track', async (req, res) => {
 
     await db
       .prepare(
-        `INSERT INTO playlist_tracks (playlist_id, track_id, position)
+        `INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
          VALUES (?, ?, ?)`
       )
       .run(playlistId, trackId, position)
 
-    res.json({ message: 'Track added to playlist' })
+    res.json({ message: 'Track added to playlist', position })
   } catch (error) {
     if (error instanceof ValidationError) {
       return sendValidationError(res, error)
@@ -295,14 +348,21 @@ router.post('/reorder', async (req, res) => {
       assertUUID(id, 'trackId')
     }
 
-    for (let index = 0; index < trackIds.length; index += 1) {
-      await db
-        .prepare(
-          `UPDATE playlist_tracks
-           SET position = ?
-           WHERE playlist_id = ? AND track_id = ?`
-        )
-        .run(index + 1, playlistId, trackIds[index])
+    await db.exec('BEGIN')
+    try {
+      for (let index = 0; index < trackIds.length; index += 1) {
+        await db
+          .prepare(
+            `UPDATE playlist_tracks
+             SET position = ?
+             WHERE playlist_id = ? AND track_id = ?`
+          )
+          .run(index + 1, playlistId, trackIds[index])
+      }
+      await db.exec('COMMIT')
+    } catch (txErr) {
+      await db.exec('ROLLBACK').catch(() => {})
+      throw txErr
     }
 
     res.json({ message: 'Playlist reordered' })
@@ -352,31 +412,22 @@ router.post('/folders', async (req, res) => {
   }
 })
 
-router.get('/folders', async (req, res) => {
-  try {
-    const db = req.app.locals.db
-    const userId = req.user.id
-
-    const folders = await db
-      .prepare('SELECT * FROM playlist_folders WHERE user_id = ? ORDER BY created_at DESC')
-      .all(userId)
-
-    res.json({ folders })
-  } catch (error) {
-    console.error('List folders error:', error)
-    res.status(500).json({ error: 'Failed to list folders' })
-  }
-})
-
 router.put('/folders/:id', async (req, res) => {
   try {
     assertUUID(req.params.id, 'id')
 
     const id = req.params.id
     const name = assertOptionalString(req.body.name, 'name', { max: 120 })
-    const parentId = req.body.parentId !== undefined && req.body.parentId !== null
-      ? (assertUUID(req.body.parentId, 'parentId'), req.body.parentId)
-      : undefined
+    const hasParentId = Object.prototype.hasOwnProperty.call(req.body, 'parentId')
+    let parentId = undefined
+    if (hasParentId) {
+      if (req.body.parentId === null || req.body.parentId === '') {
+        parentId = null
+      } else {
+        assertUUID(req.body.parentId, 'parentId')
+        parentId = req.body.parentId
+      }
+    }
 
     const db = req.app.locals.db
     const userId = req.user.id
@@ -396,9 +447,11 @@ router.put('/folders/:id', async (req, res) => {
       }
     }
 
+    const nextParentId = hasParentId ? parentId : existing.parent_id
+
     await db
       .prepare('UPDATE playlist_folders SET name = ?, parent_id = ? WHERE id = ? AND user_id = ?')
-      .run(name ?? existing.name, parentId ?? existing.parent_id, id, userId)
+      .run(name ?? existing.name, nextParentId, id, userId)
 
     const folder = await db.prepare('SELECT * FROM playlist_folders WHERE id = ? AND user_id = ?').get(id, userId)
     res.json({ message: 'Folder updated successfully', folder })
@@ -425,8 +478,16 @@ router.delete('/folders/:id', async (req, res) => {
       return res.status(404).json({ error: 'Folder not found' })
     }
 
-    await db.prepare('UPDATE playlists SET folder_id = NULL WHERE folder_id = ? AND user_id = ?').run(id, userId)
-    await db.prepare('DELETE FROM playlist_folders WHERE id = ? AND user_id = ?').run(id, userId)
+    await db.exec('BEGIN')
+    try {
+      await db.prepare('UPDATE playlists SET folder_id = NULL WHERE folder_id = ? AND user_id = ?').run(id, userId)
+      await db.prepare('UPDATE playlist_folders SET parent_id = ? WHERE parent_id = ? AND user_id = ?').run(existing.parent_id || null, id, userId)
+      await db.prepare('DELETE FROM playlist_folders WHERE id = ? AND user_id = ?').run(id, userId)
+      await db.exec('COMMIT')
+    } catch (txErr) {
+      await db.exec('ROLLBACK').catch(() => {})
+      throw txErr
+    }
 
     res.json({ message: 'Folder deleted successfully' })
   } catch (error) {

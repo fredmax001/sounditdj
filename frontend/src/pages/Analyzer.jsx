@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react'
+import React, { useState, useCallback, useEffect } from 'react'
 import { useDropzone } from 'react-dropzone'
 import { motion, AnimatePresence } from 'framer-motion'
 import { 
@@ -42,21 +42,27 @@ const Analyzer = () => {
     analysisError,
     tracklist,
     detectedBpm,
-    detectedKey,
-    segments,
     analysisHistory,
     startAnalysis,
     startAnalysisUrl,
     clearAnalysis,
     exportTracklist,
     updateTrack,
+    persistTracklistEdits,
+    fetchHistory,
+    selectHistoryItem,
   } = useAnalyzerStore()
+
+  useEffect(() => {
+    fetchHistory()
+  }, [fetchHistory])
 
   const onDrop = useCallback(async (acceptedFiles) => {
     const file = acceptedFiles[0]
     if (!file) return
 
-    if (!file.type.startsWith('audio/')) {
+    const isAudioExt = /\.(mp3|wav|flac|aac|ogg|m4a|aiff|aif)$/i.test(file.name || '')
+    if (!file.type.startsWith('audio/') && !isAudioExt) {
       toast.error('Please upload an audio file')
       return
     }
@@ -109,95 +115,84 @@ const Analyzer = () => {
   const CurrentStageIcon = analysisStages[analysisStage]?.icon || Activity
 
   return (
-    <div className="h-full bg-background-primary">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+    <div className="h-full bg-background-primary overflow-y-auto">
+      <div className="max-w-5xl mx-auto px-6 py-6">
         {/* Header */}
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="flex items-center gap-4 mb-10"
-        >
-          <div className="w-12 h-12 rounded-xl bg-brand-accent flex items-center justify-center">
-            <Zap className="w-6 h-6 text-black" />
+        <div className="flex items-center gap-3 mb-6 pb-4 border-b border-border">
+          <div className="w-10 h-10 rounded-lg bg-brand-accent/15 border border-brand-accent/30 text-brand-accent flex items-center justify-center shrink-0">
+            <Zap className="w-5 h-5" />
           </div>
           <div>
-            <h1 className="font-display text-4xl font-bold text-white">
-              Mix <span className="text-gradient">analyzer</span> AI
+            <h1 className="text-xl font-bold text-text-primary uppercase tracking-wide">
+              Mix Tracklist Analyzer
             </h1>
-            <p className="text-text-secondary">Upload your DJ mix and let AI detect tracks and timestamps</p>
+            <p className="text-xs font-light text-text-secondary">
+              Upload a recorded DJ set or paste a mix link to identify tracks, timestamps, and BPM.
+            </p>
           </div>
-        </motion.div>
+        </div>
 
         {/* Upload Area */}
         {!isAnalyzing && tracklist.length === 0 && !analysisError && (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            transition={{ delay: 0.1 }}
-          >
+          <div>
             <div
               {...getRootProps()}
-              className={`relative p-16 rounded-3xl border-2 border-dashed transition-all cursor-pointer ${
+              className={`relative p-10 rounded-xl border-2 border-dashed transition-all cursor-pointer ${
                 isDragActive
                   ? 'border-brand-accent bg-brand-accent-dim'
-                  : 'border-brand-accent/20 bg-background-secondary hover:border-brand-accent/50'
+                  : 'border-border bg-background-secondary hover:border-brand-accent/50'
               }`}
             >
               <input {...getInputProps()} />
-              <div className="flex flex-col items-center gap-8 relative z-10">
-                <motion.div 
-                  animate={isDragActive ? { scale: [1, 1.1, 1], rotate: [0, 5, -5, 0] } : {}}
-                  transition={{ duration: 0.5, repeat: isDragActive ? Infinity : 0 }}
-                  className={`w-28 h-28 rounded-3xl flex items-center justify-center transition-colors ${
-                    isDragActive ? 'bg-brand-accent' : 'bg-background-tertiary'
+              <div className="flex flex-col items-center gap-5 relative z-10">
+                <div
+                  className={`w-16 h-16 rounded-xl flex items-center justify-center transition-colors ${
+                    isDragActive ? 'bg-brand-accent text-brand-primary' : 'bg-background-tertiary text-brand-accent'
                   }`}
                 >
-                  <Upload className={`w-14 h-14 ${isDragActive ? 'text-black' : 'text-brand-accent'}`} />
-                </motion.div>
-                <div className="text-center w-full max-w-2xl mx-auto">
-                  <p className="text-3xl text-white font-display font-bold mb-3">
-                    {isDragActive ? 'Drop your mix here' : 'Upload your DJ mix'}
+                  <Upload className="w-8 h-8" />
+                </div>
+                <div className="text-center w-full max-w-xl mx-auto">
+                  <p className="text-base text-text-primary font-bold mb-1">
+                    {isDragActive ? 'Drop your mix here' : 'Drop a DJ mix file or click to browse'}
                   </p>
-                  <p className="text-text-secondary text-lg">
-                    Drag and drop an audio file or click to browse
+                  <p className="text-xs font-light text-text-secondary">
+                    Supports MP3, WAV, FLAC (up to 500 MB)
                   </p>
-                  <p className="text-text-muted text-sm mt-3 mb-6">
-                    Supports MP3, WAV, FLAC (max 500MB)
-                  </p>
-                  
-                  <div className="flex items-center gap-4 w-full max-w-md mx-auto relative z-10 my-8" onClick={(e) => e.stopPropagation()}>
-                    <div className="h-px bg-brand-accent/20 flex-1"></div>
-                    <span className="text-text-muted text-sm uppercase tracking-widest">or</span>
-                    <div className="h-px bg-brand-accent/20 flex-1"></div>
+
+                  <div className="flex items-center gap-3 w-full max-w-sm mx-auto relative z-10 my-5" onClick={(e) => e.stopPropagation()}>
+                    <div className="h-px bg-border flex-1" />
+                    <span className="text-text-muted text-[11px] uppercase tracking-widest">or</span>
+                    <div className="h-px bg-border flex-1" />
                   </div>
 
-                  <div className="flex gap-3 max-w-xl mx-auto" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex gap-2.5 max-w-lg mx-auto" onClick={(e) => e.stopPropagation()}>
                     <div className="relative flex-1">
-                       <LinkIcon className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-text-muted" />
-                       <input 
-                         type="url" 
-                         placeholder="Paste public audio URL for Shazam" 
-                         value={mixUrl}
-                         onChange={(e) => setMixUrl(e.target.value)}
-                         onKeyDown={(e) => {
-                            if (e.key === 'Enter') handleUrlAnalysis()
-                         }}
-                         className="w-full pl-12 pr-4 py-4 bg-background-primary border-2 border-brand-accent/20 rounded-xl text-white text-base focus:outline-none focus:border-brand-accent focus:shadow-glow transition-all"
-                       />
+                      <LinkIcon className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-text-muted" />
+                      <input
+                        type="url"
+                        placeholder="Paste public audio URL"
+                        value={mixUrl}
+                        onChange={(e) => setMixUrl(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleUrlAnalysis()
+                        }}
+                        className="w-full pl-10 pr-3 py-2.5 bg-background-primary border border-border rounded-lg text-text-primary text-xs focus:outline-none focus:border-brand-accent"
+                      />
                     </div>
-                    <button 
+                    <button
                       onClick={handleUrlAnalysis}
                       disabled={isAnalyzing}
-                      className="px-8 py-4 bg-brand-accent rounded-xl text-black font-bold text-base hover:shadow-glow hover:bg-brand-accent-bright transition-all disabled:opacity-50 flex items-center gap-2"
+                      className="px-5 py-2.5 bg-brand-accent rounded-lg text-brand-primary font-bold text-xs hover:opacity-90 transition-opacity disabled:opacity-50 flex items-center gap-1.5"
                     >
-                      <Zap className="w-5 h-5" />
-                      Analyze
+                      <Zap className="w-3.5 h-3.5" />
+                      <span>Analyze</span>
                     </button>
                   </div>
                 </div>
               </div>
             </div>
-          </motion.div>
+          </div>
         )}
 
         {/* Analysis Progress */}
@@ -421,6 +416,7 @@ const Analyzer = () => {
                             type="text"
                             value={track.title}
                             onChange={(e) => updateTrack(index, { title: e.target.value })}
+                            onBlur={persistTracklistEdits}
                             className="w-full bg-transparent border border-transparent hover:border-brand-accent/30 focus:border-brand-accent rounded px-2 py-1 text-white text-sm focus:outline-none transition-colors"
                             placeholder="Track Title"
                           />
@@ -436,6 +432,7 @@ const Analyzer = () => {
                           type="text"
                           value={track.artist}
                           onChange={(e) => updateTrack(index, { artist: e.target.value })}
+                          onBlur={persistTracklistEdits}
                           className="w-full bg-transparent border border-transparent hover:border-brand-accent/30 focus:border-brand-accent rounded px-2 py-1 text-text-secondary focus:text-white text-sm focus:outline-none transition-colors"
                           placeholder="Artist Name"
                         />
@@ -489,10 +486,11 @@ const Analyzer = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {analysisHistory.slice(0, 6).map((analysis, index) => (
                 <motion.div
-                  key={index}
+                  key={analysis.id || index}
                   initial={{ opacity: 0, y: 20 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ delay: index * 0.05 }}
+                  onClick={() => selectHistoryItem(analysis)}
                   className="bg-background-secondary rounded-2xl p-5 border border-brand-accent/10 hover:border-brand-accent/30 transition-all cursor-pointer"
                 >
                   <div className="flex items-start justify-between mb-4">

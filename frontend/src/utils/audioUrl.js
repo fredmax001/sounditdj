@@ -35,10 +35,31 @@ export function resolveTrackAudioUrl(track, token = null) {
   }
 
   if (track.id && !String(track.id).startsWith('local-')) {
-    let url = `${MEDIA_BASE_URL}/api/media/stream/${encodeURIComponent(track.id)}`
+    let url = `${MEDIA_BASE_URL}/api/media/track/${encodeURIComponent(track.id)}`
     if (token) url += `?token=${encodeURIComponent(token)}`
     return url
   }
 
   return null
+}
+
+export function resolveArtworkUrl(artwork, token = null) {
+  if (!artwork) return null
+  const str = String(artwork).trim()
+  if (!str) return null
+  if (str.startsWith('http://') || str.startsWith('https://') || str.startsWith('data:') || str.startsWith('blob:') || str.startsWith('soundit-media://')) {
+    return str
+  }
+  if (str.startsWith('/uploads/') || str.startsWith('/api/')) {
+    let url = `${MEDIA_BASE_URL}${str}`
+    const authToken = token || (() => { try { return localStorage.getItem('fmx_access_token') || localStorage.getItem('auth_token') } catch { return null } })()
+    if (authToken && !url.includes('token=')) {
+      url += `${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(authToken)}`
+    }
+    return url
+  }
+  if (window.electronAPI?.isElectron && (str.startsWith('/') || /^[A-Za-z]:[\\/]/.test(str))) {
+    return `soundit-media://local?path=${encodeURIComponent(str)}`
+  }
+  return str
 }

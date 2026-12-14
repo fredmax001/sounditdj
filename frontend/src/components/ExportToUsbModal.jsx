@@ -21,85 +21,49 @@ import {
   UsbStorageIcon,
 } from '@components/icons/DjLogos'
 import axios from '../config/axios'
+import useAuthStore from '@store/authStore'
+import useLibraryStore from '@store/libraryStore'
+import SubscriptionGate from '@components/SubscriptionGate'
 import toast from 'react-hot-toast'
 
 const PROFILES = [
   {
-    id: 'rekordbox-usb',
-    name: 'Pioneer CDJ / XDJ (Rekordbox)',
-    icon: RekordboxIcon,
-    desc: 'AlphaTheta / Pioneer hardware compatible. Writes export.pdb database & ANLZ beatgrid/cues.',
+    id: 'generic-usb',
+    name: 'Standard Audio + M3U8',
+    icon: UsbStorageIcon,
+    desc: 'Universal folder hierarchy + relative .m3u8 playlists for any media player or DJ setup.',
     compatibility: {
-      audio: 'MP3, WAV, AIFF, FLAC, AAC',
-      cues: 'Hot Cues (up to 8) & Memory Cues',
-      loops: 'Saved loops & active loops',
-      grids: 'Pioneer DAT/EXT beatgrid anchors',
-      hardware: 'CDJ-3000, CDJ-2000NXS2, XDJ-XZ, XDJ-RX3, OPUS-QUAD, OMNIS-DUO',
+      audio: 'MP3, WAV, AIFF, FLAC, M4A, AAC, OGG, OPUS',
+      playlist: 'Relative .m3u8 playlists',
+      cues: 'Not stored in M3U8 (audio tags untouched)',
+      grids: 'Not stored in M3U8',
+      hardware: 'Universal USB media players & DJ decks',
     },
   },
   {
-    id: 'engine-dj',
-    name: 'Denon DJ (Engine OS)',
-    icon: EngineDjIcon,
-    desc: 'Engine DJ database structure compatible with Prime 4, SC6000, SC Live series.',
+    id: 'virtualdj',
+    name: 'VirtualDJ (database.xml)',
+    icon: VirtualDjIcon,
+    desc: 'Valid VirtualDJ database.xml entries with Hot Cues, Memory Cues, Loops, Beatgrid, BPM & Key.',
     compatibility: {
-      audio: 'MP3, WAV, AIFF, FLAC, ALAC, OGG',
-      cues: 'Hot Cues (up to 8)',
-      loops: 'Saved loops',
-      grids: 'Engine OS dynamic beatgrids',
-      hardware: 'Denon Prime 4+, SC6000M, SC Live 2/4, Numark Mixstream',
-    },
-  },
-  {
-    id: 'serato',
-    name: 'Serato DJ Pro',
-    icon: SeratoIcon,
-    desc: 'Writes _Serato_/Subcrates and track tags for Serato USB library reading.',
-    compatibility: {
-      audio: 'MP3, WAV, AIFF, FLAC, AAC, OGG',
-      cues: 'Hot Cues (up to 8) with color codes',
-      loops: 'Saved loops',
-      grids: 'Serato beatgrid markers',
-      hardware: 'All Serato DJ Pro & Lite controllers and DVS mixers',
+      audio: 'MP3, WAV, AIFF, FLAC, M4A, AAC, OGG, OPUS, WMA',
+      playlist: 'VirtualDJ database.xml + playlists',
+      cues: 'Hot Cues (8) & Memory Cues (8)',
+      grids: 'Loops, Beatgrid, BPM & Key',
+      hardware: 'VirtualDJ laptop & supported controllers',
     },
   },
   {
     id: 'traktor',
     name: 'Native Instruments Traktor',
     icon: TraktorIcon,
-    desc: 'Generates Traktor NML collection file and playlist trees.',
+    desc: 'Valid Traktor collection.nml XML with Hot Cues, Loops, Beatgrid, BPM & Key.',
     compatibility: {
-      audio: 'MP3, WAV, AIFF, FLAC, AAC, OGG',
-      cues: 'Hot Cues (up to 8) & Grid Cues',
-      loops: 'Traktor loop markers',
-      grids: 'Traktor beatgrid & autogrid',
-      hardware: 'Traktor Kontrol S4/S3/S2, X1, Z2, Traktor Pro 3/4',
-    },
-  },
-  {
-    id: 'virtualdj',
-    name: 'VirtualDJ',
-    icon: VirtualDjIcon,
-    desc: 'VirtualDJ library XML & M3U playlist format with performance tags.',
-    compatibility: {
-      audio: 'All standard formats',
-      cues: 'Hot Cues & POI points',
-      loops: 'Saved loops',
-      grids: 'VirtualDJ 4/4 and dynamic grids',
-      hardware: 'VirtualDJ laptop & supported standalone setups',
-    },
-  },
-  {
-    id: 'generic-usb',
-    name: 'Universal Audio USB',
-    icon: UsbStorageIcon,
-    desc: 'Direct lossless/high-bitrate folder hierarchy for car stereos, media players & general USBs.',
-    compatibility: {
-      audio: 'Original file formats preserved',
-      cues: 'Embedded ID3 cues where supported',
-      loops: 'N/A',
-      grids: 'N/A',
-      hardware: 'Any USB-compatible media player or audio system',
+      audio: 'MP3, WAV, AIFF, FLAC, M4A, AAC, OGG',
+      playlist: 'Traktor collection.nml COLLECTION + PLAYLISTS',
+      cues: 'Hot Cues (8) & Grid Cues (No Memory Cues)',
+      grids: 'Loops, AutoGrid, BPM & Key',
+      hardware: 'Traktor Pro 3/4 & Kontrol hardware',
     },
   },
 ]
@@ -110,10 +74,13 @@ export default function ExportToUsbModal({
   tracks = [],
   playlist = null,
   devices = [],
+  initialDevice = null,
   onStartExport,
 }) {
+  const entitlement = useAuthStore((s) => s.entitlement)
   const [selectedDevice, setSelectedDevice] = useState(null)
-  const [selectedProfile, setSelectedProfile] = useState('rekordbox-usb')
+  const [selectedProfile, setSelectedProfile] = useState('generic-usb')
+  const [compatReport, setCompatReport] = useState(null)
   const [folderStructure, setFolderStructure] = useState('artist-album')
   const [copyAudio, setCopyAudio] = useState(true)
   const [exportCues, setExportCues] = useState(true)
@@ -121,13 +88,39 @@ export default function ExportToUsbModal({
   const [overwriteDuplicates, setOverwriteDuplicates] = useState(false)
   const [isExporting, setIsExporting] = useState(false)
 
-  // Default to first writable device
+  // Default to dropped device or first writable device
   useEffect(() => {
+    if (isOpen && initialDevice) {
+      setSelectedDevice(initialDevice)
+      return
+    }
     if (devices.length > 0 && !selectedDevice) {
       const preferred = devices.find((d) => d.writable !== false) || devices[0]
       setSelectedDevice(preferred)
     }
-  }, [devices, selectedDevice])
+  }, [isOpen, initialDevice, devices, selectedDevice])
+
+  // Evaluate 3-layer compatibility when modal opens or profile changes
+  useEffect(() => {
+    if (!isOpen) return
+    let active = true
+    const runCheck = async () => {
+      if (window.electronAPI?.checkExportCompatibility) {
+        const res = await window.electronAPI.checkExportCompatibility({
+          tracks,
+          playlists: playlist ? [playlist] : [],
+          profileId: selectedProfile,
+        }).catch(() => null)
+        if (active && res && !res.error) {
+          setCompatReport(res)
+          return
+        }
+      }
+      if (active) setCompatReport(null)
+    }
+    runCheck()
+    return () => { active = false }
+  }, [isOpen, tracks, playlist, selectedProfile])
 
   // Calculate required disk space
   const totalRequiredBytes = useMemo(() => {
@@ -149,6 +142,10 @@ export default function ExportToUsbModal({
   if (!isOpen) return null
 
   const handleExecuteExport = async () => {
+    if (!entitlement?.allowed) {
+      toast.error('Active Pro subscription or 14-day trial required to export')
+      return
+    }
     if (!selectedDevice) {
       toast.error('Please select a destination USB device')
       return
@@ -162,12 +159,55 @@ export default function ExportToUsbModal({
     try {
       // Desktop Electron local USB export (writes directly to the mounted USB drive!)
       if (window.electronAPI?.exportLocalUsb) {
+        const localJob = {
+          id: `local-usb-${Date.now()}`,
+          isLocal: true,
+          status: 'running',
+          progress: 5,
+          profile: selectedProfile,
+          destination: selectedDevice.mountPoint,
+          label: `Exporting to ${selectedDevice.name}...`,
+          totalFiles: tracks.length,
+          completedFiles: 0,
+        }
+        onStartExport?.(localJob)
+        onClose()
+        const storeState = useLibraryStore.getState()
+        const exportTrackIdSet = new Set(tracks.map((t) => String(t.id)))
+        let exportPlaylists = []
+        let exportFolders = []
+        if (playlist) {
+          exportPlaylists = [{
+            ...playlist,
+            trackIds: tracks.map((t) => String(t.id)),
+          }]
+          exportFolders = storeState.folders || []
+        } else {
+          const matchingPlaylists = (storeState.playlists || [])
+            .map((pl) => {
+              const ids = (pl.trackIds || pl.tracks || [])
+                .map((x) => (typeof x === 'object' ? String(x.id) : String(x)))
+                .filter((id) => exportTrackIdSet.has(id))
+              return ids.length > 0 ? { ...pl, trackIds: ids } : null
+            })
+            .filter(Boolean)
+          if (matchingPlaylists.length > 0) {
+            exportPlaylists = matchingPlaylists
+            exportFolders = storeState.folders || []
+          } else if (tracks.length > 0) {
+            exportPlaylists = [{
+              id: `soundit-export-${Date.now()}`,
+              name: 'Sound It DJ Export',
+              trackIds: tracks.map((t) => String(t.id)),
+            }]
+          }
+        }
         const res = await window.electronAPI.exportLocalUsb({
           target: selectedProfile,
           mountPoint: selectedDevice.mountPoint,
           tracks,
-          playlists: playlist ? [playlist] : [],
-          folders: [],
+          playlists: exportPlaylists,
+          folders: exportFolders,
           options: {
             folderStructure,
             duplicatePolicy: overwriteDuplicates ? 'overwrite' : 'skip',
@@ -177,8 +217,13 @@ export default function ExportToUsbModal({
           },
         })
         if (res?.success) {
-          toast.success(`Exported ${res.filesWritten || tracks.length} file(s) to ${selectedDevice.name}!`)
-          onClose()
+          const copied = res.filesWritten ?? res.report?.counts?.copied ?? 0
+          const skipped = res.skippedCount || 0
+          toast.success(
+            copied > 0
+              ? `Exported ${copied} file(s) to ${selectedDevice.name}!`
+              : `Synced ${skipped} existing track(s) on ${selectedDevice.name}.`
+          )
         } else {
           toast.error(res?.error || 'USB export failed')
         }
@@ -241,6 +286,12 @@ export default function ExportToUsbModal({
           </button>
         </div>
 
+        {!entitlement?.allowed ? (
+          <div className="flex-1 overflow-y-auto">
+            <SubscriptionGate featureName="USB & DJ Playlist Export" inline />
+          </div>
+        ) : (
+        <>
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
           {/* Step 1: Destination Device */}
@@ -419,30 +470,46 @@ export default function ExportToUsbModal({
             </div>
           </div>
 
-          {/* Compatibility Breakdown Card */}
-          <div className="p-4 rounded-lg bg-background-tertiary/40 border border-border/80">
-            <div className="flex items-center gap-2 mb-2 text-xs font-semibold text-text-primary">
-              <Info className="w-3.5 h-3.5 text-brand-sky" />
-              <span>Compatibility Breakdown ({currentProfileObj.name})</span>
+          {/* Compatibility Breakdown Card (Audio, Playlist, Performance Metadata + Warnings) */}
+          <div className="p-4 rounded-lg bg-background-tertiary/40 border border-border/80 space-y-3">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
+              <span className="flex items-center gap-2">
+                <Info className="w-3.5 h-3.5 text-brand-sky" />
+                <span>Compatibility Report ({currentProfileObj.name})</span>
+              </span>
+              {compatReport && (
+                <span className={`text-[10px] px-2 py-0.5 rounded font-mono ${compatReport.compatible ? 'bg-green-500/15 text-green-400' : 'bg-amber-500/15 text-amber-300'}`}>
+                  {compatReport.audioPlayback?.supportedCount ?? tracks.length}/{compatReport.audioPlayback?.totalCount ?? tracks.length} Audio OK
+                </span>
+              )}
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-              <div>
-                <span className="text-text-muted block text-[10px] uppercase">Audio</span>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px]">
+              <div className="p-2 rounded bg-background-primary/50 border border-border/50">
+                <span className="text-text-muted block text-[10px] uppercase">1. Audio Playback</span>
                 <span className="text-text-secondary">{currentProfileObj.compatibility.audio}</span>
               </div>
-              <div>
-                <span className="text-text-muted block text-[10px] uppercase">Cues</span>
-                <span className="text-text-secondary">{currentProfileObj.compatibility.cues}</span>
+              <div className="p-2 rounded bg-background-primary/50 border border-border/50">
+                <span className="text-text-muted block text-[10px] uppercase">2. Playlist Format</span>
+                <span className="text-text-secondary">{currentProfileObj.compatibility.playlist}</span>
               </div>
-              <div>
-                <span className="text-text-muted block text-[10px] uppercase">Loops & Grid</span>
-                <span className="text-text-secondary">{currentProfileObj.compatibility.grids}</span>
-              </div>
-              <div>
-                <span className="text-text-muted block text-[10px] uppercase">Hardware</span>
-                <span className="text-text-secondary">{currentProfileObj.compatibility.hardware}</span>
+              <div className="p-2 rounded bg-background-primary/50 border border-border/50">
+                <span className="text-text-muted block text-[10px] uppercase">3. Performance Metadata</span>
+                <span className="text-text-secondary">{currentProfileObj.compatibility.cues} • {currentProfileObj.compatibility.grids}</span>
               </div>
             </div>
+            {compatReport?.allWarnings?.length > 0 && (
+              <div className="p-2.5 rounded bg-amber-500/10 border border-amber-500/30 space-y-1">
+                <div className="text-[11px] font-semibold text-amber-300 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>Metadata / Compatibility Warnings</span>
+                </div>
+                <ul className="list-disc list-inside text-[11px] text-amber-200/90 space-y-0.5">
+                  {compatReport.allWarnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
         </div>
 
@@ -495,6 +562,8 @@ export default function ExportToUsbModal({
             </button>
           </div>
         </div>
+        </>
+        )}
       </div>
     </div>
   )

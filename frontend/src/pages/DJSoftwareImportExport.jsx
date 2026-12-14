@@ -666,7 +666,7 @@ function DJSoftwareImportExport({ initialTab = 'export' }) {
                         <AlertTriangle className="w-8 h-8 text-text-muted mx-auto mb-2" />
                         <div className="text-sm font-medium text-text-primary">No local playlists found</div>
                         <p className="text-xs text-text-muted mt-1 max-w-sm mx-auto">
-                          We searched the standard path for {currentSource?.label}. If it is installed elsewhere, use "Single File" or "Browse Folder" to select your library manually.
+                          We searched the standard path for {currentSource?.label}. If it is installed elsewhere, use &ldquo;Single File&rdquo; or &ldquo;Browse Folder&rdquo; to select your library manually.
                         </p>
                       </div>
                     ) : (
@@ -803,7 +803,6 @@ function DJSoftwareImportExport({ initialTab = 'export' }) {
                           ref={folderInputRef}
                           type="file"
                           webkitdirectory=""
-                          directory=""
                           multiple
                           onChange={handleFolderSelect}
                           disabled={isImporting}
@@ -987,7 +986,7 @@ function DJSoftwareImportExport({ initialTab = 'export' }) {
                       <div className="flex items-center gap-2">
                         <CheckCircle2 className="w-5 h-5 text-green-400" />
                         <span className="text-sm font-medium text-text-primary">
-                          Imported "{importResult.playlist?.name}"
+                          Imported &ldquo;{importResult.playlist?.name}&rdquo;
                         </span>
                       </div>
                       <div className="grid grid-cols-3 gap-3">

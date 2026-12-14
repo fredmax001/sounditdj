@@ -1,10 +1,11 @@
-FROM node:lts-alpine
+# Electron builds require native desktop toolchains; use this Dockerfile to run the bundled web/backend server in containers.
+FROM node:22-slim
 ENV NODE_ENV=production
 WORKDIR /usr/src/app
-COPY ["package.json", "package-lock.json*", "npm-shrinkwrap.json*", "./"]
-RUN npm install --production --silent && mv node_modules ../
-COPY . .
-EXPOSE 3000
-RUN chown -R node /usr/src/app
+COPY backend/package*.json ./backend/
+RUN cd backend && npm ci --omit=dev
+COPY backend/ ./backend/
+COPY electron/frontend-dist/ ./backend/dist/
+EXPOSE 3001
 USER node
-CMD ["node", "main.js"]
+CMD ["node", "backend/src/index.js"]

@@ -1,16 +1,10 @@
+import { getTrustedClientIp } from './logging.js'
+
 const buckets = new Map()
 const minuteTraffic = []
 
 let baselineRpm = 0
 let protectionModeUntil = 0
-
-function getClientIp(req) {
-  const forwardedFor = req.headers['x-forwarded-for']
-  if (forwardedFor) {
-    return String(forwardedFor).split(',')[0].trim()
-  }
-  return req.ip || req.socket?.remoteAddress || 'unknown'
-}
 
 function cleanupExpiredBuckets(now) {
   for (const [key, bucket] of buckets.entries()) {
@@ -48,7 +42,7 @@ function updateTrafficAnomaly(now) {
 function createLimiter({ windowMs, maxPerWindow, keyPrefix }) {
   return (req, res, next) => {
     const now = Date.now()
-    const ip = getClientIp(req)
+    const ip = getTrustedClientIp(req)
     cleanupExpiredBuckets(now)
     updateTrafficAnomaly(now)
 

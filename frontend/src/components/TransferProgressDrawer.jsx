@@ -16,10 +16,34 @@ export default function TransferProgressDrawer({ job, onDismiss }) {
   const [jobState, setJobState] = useState(job)
   const [elapsed, setElapsed] = useState(0)
 
-  // Poll job status while active
+  // Poll job status while active (or subscribe to Electron local IPC events)
   useEffect(() => {
     if (!job?.id) return
     setJobState(job)
+
+    if (job.isLocal && window.electronAPI?.onLocalExportProgress) {
+      const startTime = Date.now()
+      const unsubscribe = window.electronAPI.onLocalExportProgress((payload) => {
+        setElapsed(Math.floor((Date.now() - startTime) / 1000))
+        setJobState((prev) => {
+          const nextStatus = payload.status
+            || (payload.stage === 'complete' ? 'completed' : payload.stage === 'error' ? 'failed' : 'running')
+          return {
+            ...(prev || job),
+            status: nextStatus,
+            progress: payload.progress ?? prev?.progress ?? 0,
+            currentTrack: payload.currentFile || payload.message || prev?.currentTrack,
+            completedFiles: payload.completed ?? prev?.completedFiles ?? 0,
+            totalFiles: payload.total ?? prev?.totalFiles ?? 0,
+            error: payload.error || prev?.error,
+            logs: payload.message
+              ? [...(prev?.logs || []).slice(-30), payload.message]
+              : prev?.logs,
+          }
+        })
+      })
+      return () => unsubscribe?.()
+    }
 
     let isSubscribed = true
     const startTime = Date.now()
@@ -44,7 +68,7 @@ export default function TransferProgressDrawer({ job, onDismiss }) {
       isSubscribed = false
       clearInterval(interval)
     }
-  }, [job?.id])
+  }, [job?.id, job?.isLocal])
 
   if (!jobState) return null
 
@@ -72,7 +96,11 @@ export default function TransferProgressDrawer({ job, onDismiss }) {
   const handleCancel = async () => {
     if (!window.confirm('Cancel this transfer operation?')) return
     try {
-      await axios.post(`/api/transfer/jobs/${jobState.id}/cancel`)
+      if (jobState.isLocal && window.electronAPI?.cancelLocalTransfer) {
+        await window.electronAPI.cancelLocalTransfer(jobState.id)
+      } else {
+        await axios.post(`/api/transfer/jobs/${jobState.id}/cancel`)
+      }
       setJobState((prev) => ({ ...prev, status: 'cancelled' }))
     } catch (err) {
       console.warn('Cancel error:', err)
@@ -202,8 +230,9 @@ export default function TransferProgressDrawer({ job, onDismiss }) {
               </div>
             ))}
           {isCompleted && (
-            <div className="text-green-400 font-semibold mt-2">
-              ✓ Database integrity checked, ANLZ beatgrid verified, cue points intact.
+            <div className="flex items-center gap-1.5 text-green-400 font-semibold mt-2">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Database integrity checked, ANLZ beatgrid verified, cue points intact.</span>
             </div>
           )}
         </div>

@@ -9,6 +9,7 @@ import {
   FileAudio,
   Globe,
   Headphones,
+  Lightbulb,
   Link as LinkIcon,
   Loader2,
   Music,
@@ -28,7 +29,13 @@ const TABS = [
 
 function openExternal(url) {
   if (!url) return
-  window.open(url, '_blank', 'noopener,noreferrer')
+  try {
+    const parsed = new URL(String(url), window.location.origin)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return
+    window.open(parsed.toString(), '_blank', 'noopener,noreferrer')
+  } catch {
+    // Ignore malformed URLs
+  }
 }
 
 function EmptyState({ icon: Icon, title, description }) {
@@ -174,7 +181,7 @@ const Integration = ({ initialTab }) => {
       setSoundCloudResult(response.data)
 
       if (response.data.hint) {
-        toast(response.data.hint, { icon: '💡', duration: 5000 })
+        toast(response.data.hint, { duration: 5000 })
       } else {
         appendHistory({
           type: 'SoundCloud',
@@ -191,14 +198,29 @@ const Integration = ({ initialTab }) => {
     }
   }
 
+  const downloadProxiedFile = async (sourceUrl, filename) => {
+    const response = await axios.get('/api/integration/download-file', {
+      params: { url: sourceUrl, filename },
+      responseType: 'blob',
+    })
+    const blobUrl = URL.createObjectURL(response.data)
+    const link = document.createElement('a')
+    link.href = blobUrl
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 5000)
+  }
+
   const handleSoundCloudDownload = async (track) => {
-    const loadingToast = toast.loading('Generating direct download link...')
+    const loadingToast = toast.loading('Downloading track...')
     try {
       // New provider: downloadUrl already resolved at search time
       if (track.downloadUrl) {
-        toast.success('Direct download started!', { id: loadingToast })
         const filename = `${track.title || 'SoundCloud-Track'}.mp3`
-        window.location.href = `/api/integration/download-file?url=${encodeURIComponent(track.downloadUrl)}&filename=${encodeURIComponent(filename)}`
+        await downloadProxiedFile(track.downloadUrl, filename)
+        toast.success('Download completed!', { id: loadingToast })
         return
       }
 
@@ -214,15 +236,15 @@ const Integration = ({ initialTab }) => {
       })
 
       if (response.data.downloadUrl) {
-        toast.success('Direct download started!', { id: loadingToast })
         const filename = `${track.title || 'SoundCloud-Track'}.mp3`
-        window.location.href = `/api/integration/download-file?url=${encodeURIComponent(response.data.downloadUrl)}&filename=${encodeURIComponent(filename)}`
+        await downloadProxiedFile(response.data.downloadUrl, filename)
+        toast.success('Download completed!', { id: loadingToast })
       } else {
         throw new Error('Download URL not returned')
       }
     } catch (err) {
       console.error('Download error:', err)
-      toast.error(err.response?.data?.error || 'Failed to generate download link', { id: loadingToast })
+      toast.error(err.response?.data?.error || 'Failed to download track', { id: loadingToast })
     }
   }
 
@@ -311,19 +333,19 @@ const Integration = ({ initialTab }) => {
   }
 
   const handleAudiomackDownload = async (track) => {
-    const loadingToast = toast.loading('Generating direct download link...')
+    const loadingToast = toast.loading('Downloading track...')
     try {
       const response = await axios.get(`/api/integration/audiomack/play/${encodeURIComponent(track.id)}`)
       if (response.data.streamUrl) {
-        toast.success('Direct download started!', { id: loadingToast })
         const filename = `${track.title || 'Audiomack-Track'}.mp3`
-        window.location.href = `/api/integration/download-file?url=${encodeURIComponent(response.data.streamUrl)}&filename=${encodeURIComponent(filename)}`
+        await downloadProxiedFile(response.data.streamUrl, filename)
+        toast.success('Download completed!', { id: loadingToast })
       } else {
         throw new Error('Stream URL not returned')
       }
     } catch (err) {
       console.error('Download error:', err)
-      toast.error(err.response?.data?.error || 'Failed to generate download link', { id: loadingToast })
+      toast.error(err.response?.data?.error || 'Failed to download track', { id: loadingToast })
     }
   }
 
@@ -338,9 +360,9 @@ const Integration = ({ initialTab }) => {
       })
 
       if (response.data.downloadUrl) {
-        toast.success('Direct download started!', { id: loadingToast })
         const filename = `${track.title || 'Track'}.mp3`
-        window.location.href = `/api/integration/download-file?url=${encodeURIComponent(response.data.downloadUrl)}&filename=${encodeURIComponent(filename)}`
+        await downloadProxiedFile(response.data.downloadUrl, filename)
+        toast.success('Download completed!', { id: loadingToast })
       } else {
         throw new Error('Fallback URL not returned')
       }
@@ -401,58 +423,32 @@ const Integration = ({ initialTab }) => {
   }
 
   return (
-    <div className="h-full bg-background-primary">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
-        <motion.div
-          initial={{ opacity: 0, y: 24 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="mb-10"
-        >
-          <div className="relative overflow-hidden rounded-[28px] border border-brand-accent/10 bg-background-secondary p-8 sm:p-10 noise">
-            <div className="absolute inset-0 bg-gradient-to-br from-brand-accent/10 via-transparent to-cyan-400/10 pointer-events-none" />
-            <div className="relative z-10">
-              <div className="flex items-center gap-4 mb-5">
-                <div className="w-14 h-14 rounded-2xl bg-brand-accent flex items-center justify-center">
-                  <Disc3 className="w-7 h-7 text-black" />
-                </div>
-                <div>
-                  <h1 className="font-display text-4xl sm:text-5xl font-bold text-white">
-                    Music <span className="text-gradient">integrations</span>
-                  </h1>
-                  <p className="text-text-secondary mt-1">
-                    One control surface for SoundCloud, Boomplay, Audiomack downloads, and Shazam track recognition.
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid md:grid-cols-3 gap-4">
-                <div className="rounded-2xl border border-brand-accent/10 bg-background-primary/30 p-4">
-                  <p className="text-xs uppercase tracking-[0.24em] text-brand-accent mb-2">Search & Stream</p>
-                  <p className="text-white font-semibold">SoundCloud and Boomplay tracks</p>
-                </div>
-                <div className="rounded-2xl border border-brand-accent/10 bg-background-primary/30 p-4">
-                  <p className="text-xs uppercase tracking-[0.24em] text-brand-accent mb-2">Metadata</p>
-                  <p className="text-white font-semibold">Shazam recognition via URL</p>
-                </div>
-                <div className="rounded-2xl border border-brand-accent/10 bg-background-primary/30 p-4">
-                  <p className="text-xs uppercase tracking-[0.24em] text-brand-accent mb-2">Playback</p>
-                  <p className="text-white font-semibold">Audiomack signed stream URLs</p>
-                </div>
-              </div>
+    <div className="h-full bg-background-primary overflow-y-auto">
+      <div className="max-w-5xl mx-auto px-6 py-6 space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-brand-accent/15 border border-brand-accent/30 text-brand-accent flex items-center justify-center shrink-0">
+              <Disc3 className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-text-primary uppercase tracking-wide">
+                Track Discovery &amp; Integrations
+              </h1>
+              <p className="text-xs font-light text-text-secondary">
+                Search, resolve, and identify tracks from SoundCloud, Spotify, Boomplay, Audiomack, and Shazam.
+              </p>
             </div>
           </div>
-        </motion.div>
+        </div>
 
         {!providers?.configured && (
-          <div className="mb-8">
-            <StatusBanner
-              title="RapidAPI key missing"
-              description="Set RAPIDAPI_KEY in backend/.env before using these tools."
-            />
-          </div>
+          <StatusBanner
+            title="Online lookup service unavailable"
+            description="Sign in to Sound It DJ Cloud or check your internet connection to use track discovery tools."
+          />
         )}
 
-        <div className="flex gap-2 mb-8 flex-wrap">
+        <div className="flex gap-1.5 flex-wrap bg-background-secondary p-1 rounded-xl border border-border w-fit">
           {TABS.map((tab) => {
             const Icon = tab.icon
             const isActive = activeTab === tab.id
@@ -460,14 +456,14 @@ const Integration = ({ initialTab }) => {
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
-                className={`flex items-center gap-2 px-5 py-3 rounded-xl font-semibold transition-all ${
+                className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
                   isActive
-                    ? 'bg-brand-accent text-black'
-                    : 'bg-background-secondary text-text-secondary hover:text-brand-accent border border-brand-accent/10'
+                    ? 'bg-brand-accent text-brand-primary'
+                    : 'text-text-secondary hover:text-text-primary hover:bg-background-tertiary'
                 }`}
               >
-                <Icon className="w-5 h-5" />
-                {tab.label}
+                <Icon className="w-4 h-4" />
+                <span>{tab.label}</span>
               </button>
             )
           })}
@@ -477,18 +473,18 @@ const Integration = ({ initialTab }) => {
           {activeTab === 'soundcloud' && (
             <motion.div
               key="soundcloud"
-              initial={{ opacity: 0, y: 18 }}
+              initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -18 }}
+              exit={{ opacity: 0, y: -12 }}
             >
               <SectionCard
                 icon={Globe}
-                title="SoundCloud URL Resolver & Downloader"
-                description="Paste a SoundCloud track or playlist URL to get a direct download link. For keyword search, use Audiomack or Boomplay."
+                title="SoundCloud Track & Playlist Downloader"
+                description="Paste a SoundCloud track or playlist link to fetch track details and download audio."
               >
                 {soundCloudResult?.hint && (
-                  <div className="mb-4 p-4 rounded-2xl bg-amber-400/10 border border-amber-400/20 text-amber-200 text-sm flex items-start gap-3">
-                    <span className="text-lg">💡</span>
+                  <div className="mb-4 p-3.5 rounded-xl bg-amber-400/10 border border-amber-400/20 text-amber-200 text-xs flex items-start gap-2.5">
+                    <Lightbulb className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
                     <p>{soundCloudResult.hint}</p>
                   </div>
                 )}

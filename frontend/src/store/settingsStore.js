@@ -1,14 +1,15 @@
 import { create } from 'zustand'
 import axios from '../config/axios.js'
+import useAuthStore from './authStore.js'
 
 const useSettingsStore = create((set, get) => ({
   // Settings state
   settings: {
     account: {
-      name: 'DJ User',
-      email: 'user@example.com',
-      djName: 'CREATE User',
-      bio: 'Professional DJ and music producer',
+      name: '',
+      email: '',
+      djName: '',
+      bio: '',
       profilePhoto: null,
     },
     library: {
@@ -77,13 +78,23 @@ const useSettingsStore = create((set, get) => ({
     try {
       const response = await axios.get('/api/settings')
       if (response.data.success && response.data.settings?.data) {
-        set({ 
-          settings: { ...get().settings, ...response.data.settings.data },
-          isLoading: false 
+        const current = get().settings
+        const incoming = response.data.settings.data
+        set({
+          settings: {
+            ...current,
+            ...incoming,
+            account: { ...current.account, ...(incoming.account || {}) },
+          },
+          isLoading: false,
         })
+        if (response.data.user) {
+          useAuthStore.setState((s) => ({
+            user: { ...(s.user || {}), ...response.data.user },
+          }))
+        }
       }
     } catch (error) {
-      console.error('Failed to fetch settings:', error)
       set({ error: error.message, isLoading: false })
     }
   },
@@ -106,9 +117,13 @@ const useSettingsStore = create((set, get) => ({
   // Save account info
   saveAccount: async (accountData) => {
     try {
-      await axios.put('/api/settings/account', accountData)
+      const res = await axios.put('/api/settings/account', accountData)
+      const mergedUser = res.data?.user || accountData
       set((state) => ({
-        settings: { ...state.settings, account: { ...state.settings.account, ...accountData } }
+        settings: { ...state.settings, account: { ...state.settings.account, ...mergedUser } },
+      }))
+      useAuthStore.setState((s) => ({
+        user: { ...(s.user || {}), ...mergedUser },
       }))
       return true
     } catch (error) {
@@ -166,6 +181,32 @@ const useSettingsStore = create((set, get) => ({
     } catch (error) {
       console.error('Failed to fetch storage info:', error)
     }
+    return null
+  },
+
+  changePassword: async ({ currentPassword, newPassword }) => {
+    const response = await axios.post('/api/settings/change-password', { currentPassword, newPassword })
+    return response.data
+  },
+
+  deleteAccount: async () => {
+    const response = await axios.delete('/api/settings/account')
+    return response.data
+  },
+
+  exportBackup: async () => {
+    const response = await axios.get('/api/settings/export-backup')
+    return response.data.backup
+  },
+
+  resetCloudLibrary: async () => {
+    const response = await axios.post('/api/settings/reset-library')
+    return response.data
+  },
+
+  submitSupportTicket: async ({ subject, message }) => {
+    const response = await axios.post('/api/settings/support', { subject, message })
+    return response.data
   },
 }))
 

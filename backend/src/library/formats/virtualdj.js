@@ -173,9 +173,12 @@ export function parseVirtualDjXml(xmlContent) {
 /** Serialize a normalized library to VirtualDJ XML. */
 export function generateVirtualDjXml(library) {
   const tracks = library?.tracks || []
+  const playlists = library?.playlists || []
+  const playlistById = new Map(playlists.map((playlist) => [playlist.sourceId, playlist]))
   const trackByRef = new Map()
   tracks.forEach((track, index) => {
     trackByRef.set(track.sourceId || `track-${index}`, index)
+    if (track.id != null) trackByRef.set(track.id, index)
   })
 
   let xml = '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -198,18 +201,23 @@ export function generateVirtualDjXml(library) {
       xml += `    <Poi Type="${cue.kind === CUE_KINDS.MEMORY ? 'memory' : 'cue'}" Pos="${Number(cue.position || 0).toFixed(3)}" Num="${cue.kind === CUE_KINDS.MEMORY ? -1 : Math.max(0, (cue.slot || 1) - 1)}" Name="${escapeXml(cue.name || '')}"${cue.color ? ` Color="${escapeXml(cue.color)}"` : ''}/>\n`
     }
     for (const loop of track.loops || []) {
-      xml += `    <Poi Type="loop" Pos="${Number(loop.start || 0).toFixed(3)}" End="${Number(loop.end || 0).toFixed(3)}" Num="${Math.max(0, (loop.slot || 1) - 1)}" Name="${escapeXml(loop.name || '')}"${loop.color ? ` Color="${escapeXml(loop.color)}"` : ''}/>\n`
+      const start = Number(loop.start || 0)
+      const end = Number(loop.end || 0)
+      const size = Math.max(0, end - start)
+      xml += `    <Poi Type="loop" Pos="${start.toFixed(3)}" End="${end.toFixed(3)}" Size="${size.toFixed(3)}" Num="${Math.max(0, (loop.slot || 1) - 1)}" Name="${escapeXml(loop.name || '')}"${loop.color ? ` Color="${escapeXml(loop.color)}"` : ''}/>\n`
     }
     xml += '  </Song>\n'
   })
 
-  for (const playlist of library?.playlists || []) {
+  for (const playlist of playlists) {
+    const parentName = playlist.parentId && playlistById.get(playlist.parentId)?.name
+    const parentAttr = parentName ? ` Parent="${escapeXml(parentName)}"` : ''
     if (playlist.isFolder) {
-      xml += `  <Playlist Name="${escapeXml(playlist.name)}" Type="folder" Folder="true"/>\n`
+      xml += `  <Playlist Name="${escapeXml(playlist.name)}" Type="folder" Folder="true"${parentAttr}/>\n`
       continue
     }
     const refs = playlist.trackIds || playlist.sourceTrackRefs || []
-    xml += `  <Playlist Name="${escapeXml(playlist.name)}" Entries="${refs.length}">\n`
+    xml += `  <Playlist Name="${escapeXml(playlist.name)}" Entries="${refs.length}"${parentAttr}>\n`
     for (const ref of refs) {
       const index = trackByRef.get(ref)
       if (index === undefined) continue

@@ -137,13 +137,13 @@ class KimiAgent {
 
   // Main entry point
   async processTask(task) {
-    const { type, trackId, audioPath, userPrompt, options = {} } = task;
+    const { type, trackId, userId = null, audioPath, userPrompt, options = {} } = task;
 
     console.log(`🎯 Agent processing: ${type} for track ${trackId}`);
 
     const systemPrompt = this.buildSystemPrompt();
     const plan = await this.createExecutionPlan(type, userPrompt, audioPath);
-    const results = await this.executePlan(plan, trackId, audioPath, options);
+    const results = await this.executePlan(plan, trackId, audioPath, options, userId);
     await this.storeMemory(trackId, type, results);
 
     return results;
@@ -212,7 +212,7 @@ Return JSON plan with steps and tool calls needed. Format: {"steps": [{"tool": "
     }
   }
 
-  async executePlan(plan, trackId, audioPath, options) {
+  async executePlan(plan, trackId, audioPath, options, userId = null) {
     const results = [];
 
     for (const step of plan.steps || []) {
@@ -226,6 +226,7 @@ Return JSON plan with steps and tool calls needed. Format: {"steps": [{"tool": "
       try {
         const result = await tool({
           trackId,
+          userId,
           audioPath,
           params: step.params || {},
           options
@@ -419,16 +420,17 @@ Generate a detailed prompt for an image generation model (DALL-E, Midjourney, or
     };
   }
 
-  async queryLibraryTool({ params }) {
+  async queryLibraryTool({ userId, params }) {
     if (!this.db) return { error: 'Database not available' };
+    if (!userId) return { error: 'User context required' };
 
     try {
-      const query = `%${params.query}%`;
+      const query = `%${params.query || ''}%`;
       const tracks = await this.db.prepare(
         `SELECT * FROM tracks 
-         WHERE title LIKE ? OR artist LIKE ? OR genre LIKE ?
+         WHERE user_id = ? AND (title LIKE ? OR artist LIKE ? OR genre LIKE ?)
          LIMIT 10`
-      ).all(query, query, query);
+      ).all(userId, query, query, query);
 
       return { count: tracks.length, tracks };
     } catch (error) {
@@ -436,11 +438,12 @@ Generate a detailed prompt for an image generation model (DALL-E, Midjourney, or
     }
   }
 
-  async searchSimilarTool({ trackId, params }) {
+  async searchSimilarTool({ trackId, userId }) {
     if (!this.db) return { error: 'Database not available' };
+    if (!userId) return { error: 'User context required' };
 
     try {
-      const track = await this.db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId);
+      const track = await this.db.prepare('SELECT * FROM tracks WHERE id = ? AND user_id = ?').get(trackId, userId);
       if (!track) return { error: 'Track not found' };
 
       // Find tracks with similar BPM and key

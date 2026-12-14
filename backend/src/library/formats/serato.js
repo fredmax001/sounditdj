@@ -236,37 +236,64 @@ function readNullTerminated(buffer, start) {
   return { value: buffer.subarray(start, end), next: end + 1 }
 }
 
+function findAiffId3Chunk(buffer) {
+  if (!buffer || buffer.length < 12) return null
+  const form = buffer.subarray(0, 4).toString('ascii')
+  const aiff = buffer.subarray(8, 12).toString('ascii')
+  if (form !== 'FORM' || (aiff !== 'AIFF' && aiff !== 'AIFC')) return null
+  let offset = 12
+  while (offset + 8 <= buffer.length) {
+    const id = buffer.subarray(offset, offset + 4).toString('ascii')
+    const size = buffer.readUInt32BE(offset + 4)
+    const dataStart = offset + 8
+    const dataEnd = Math.min(buffer.length, dataStart + size)
+    const paddedEnd = Math.min(buffer.length, dataStart + size + (size % 2))
+    if (id === 'ID3 ') {
+      return { found: true, offset, size, dataStart, dataEnd, paddedEnd }
+    }
+    offset = dataStart + size + (size % 2)
+  }
+  return { found: false, offset: buffer.length, size: 0, dataStart: buffer.length, dataEnd: buffer.length, paddedEnd: buffer.length }
+}
+
 export function parseId3Frames(buffer) {
-  if (!buffer || buffer.length < 10 || buffer.subarray(0, 3).toString('ascii') !== 'ID3') return null
-  const version = buffer[3]
-  const revision = buffer[4]
-  const flags = buffer[5]
-  const tagSize = syncsafeToInt(buffer.subarray(6, 10))
-  const end = Math.min(buffer.length, 10 + tagSize)
+  if (!buffer || buffer.length < 10) return null
+  let tagBuffer = buffer
+  if (buffer.subarray(0, 3).toString('ascii') !== 'ID3') {
+    const aiffChunk = findAiffId3Chunk(buffer)
+    if (!aiffChunk?.found) return null
+    tagBuffer = buffer.subarray(aiffChunk.dataStart, aiffChunk.dataEnd)
+  }
+  if (tagBuffer.length < 10 || tagBuffer.subarray(0, 3).toString('ascii') !== 'ID3') return null
+  const version = tagBuffer[3]
+  const revision = tagBuffer[4]
+  const flags = tagBuffer[5]
+  const tagSize = syncsafeToInt(tagBuffer.subarray(6, 10))
+  const end = Math.min(tagBuffer.length, 10 + tagSize)
   const frames = []
   let offset = 10
 
   // Extended header: skip it rather than misinterpret its contents.
   if (flags & 0x40) {
     if (version === 4) {
-      const extendedSize = syncsafeToInt(buffer.subarray(offset, offset + 4))
+      const extendedSize = syncsafeToInt(tagBuffer.subarray(offset, offset + 4))
       offset += extendedSize
     } else {
-      offset += 4 + buffer.readUInt32BE(offset)
+      offset += 4 + tagBuffer.readUInt32BE(offset)
     }
   }
 
   while (offset + 10 <= end) {
-    const id = buffer.subarray(offset, offset + 4).toString('ascii')
+    const id = tagBuffer.subarray(offset, offset + 4).toString('ascii')
     if (!/^[A-Z0-9]{4}$/.test(id)) break
     const size = version === 4
-      ? syncsafeToInt(buffer.subarray(offset + 4, offset + 8))
-      : buffer.readUInt32BE(offset + 4)
-    const frameFlags = buffer.readUInt16BE(offset + 8)
+      ? syncsafeToInt(tagBuffer.subarray(offset + 4, offset + 8))
+      : tagBuffer.readUInt32BE(offset + 4)
+    const frameFlags = tagBuffer.readUInt16BE(offset + 8)
     const payloadStart = offset + 10
     const payloadEnd = payloadStart + size
     if (size < 0 || payloadEnd > end) break
-    frames.push({ id, size, flags: frameFlags, payload: buffer.subarray(payloadStart, payloadEnd), offset })
+    frames.push({ id, size, flags: frameFlags, payload: tagBuffer.subarray(payloadStart, payloadEnd), offset })
     offset = payloadEnd
   }
 
@@ -277,7 +304,7 @@ export function parseId3Frames(buffer) {
     size: tagSize,
     frames,
     audioStart: 10 + tagSize,
-    raw: buffer,
+    raw: tagBuffer,
   }
 }
 
@@ -678,11 +705,21 @@ async function scanCrates(root) {
 
 export async function listSeratoCrates(seratoDir) {
   const roots = [
+    path.join(seratoDir, 'Subcrates'),
     path.join(seratoDir, 'SubCrates'),
     path.join(seratoDir, 'Crates'),
   ]
   const files = []
-  for (const root of roots) files.push(...(await scanCrates(root)))
+  const seen = new Set()
+  for (const root of roots) {
+    for (const file of await scanCrates(root)) {
+      const key = path.resolve(file).toLowerCase()
+      if (!seen.has(key)) {
+        seen.add(key)
+        files.push(file)
+      }
+    }
+  }
   return files
 }
 
@@ -812,10 +849,10 @@ function buildGeobFrame(description, data, version = 3) {
  * buffer. Audio bytes are preserved byte-for-byte.
  */
 export function writeSeratoTagsToId3(buffer, { markers2, beatgrid } = {}) {
+  const aiffChunk = findAiffId3Chunk(buffer)
   const tag = parseId3Frames(buffer)
   let version = tag?.version || 3
   if (version !== 3 && version !== 4) version = 3
-  const audio = tag ? buffer.subarray(tag.audioStart) : buffer
 
   const preserved = []
   if (tag) {
@@ -845,7 +882,22 @@ export function writeSeratoTagsToId3(buffer, { markers2, beatgrid } = {}) {
   header[4] = 0
   header[5] = 0
   header.set(intToSyncsafe(body.length), 6)
-  return Buffer.concat([header, body, audio])
+  const id3Tag = Buffer.concat([header, body])
+
+  if (aiffChunk) {
+    const chunkHeader = Buffer.alloc(8)
+    chunkHeader.write('ID3 ', 0, 'ascii')
+    chunkHeader.writeUInt32BE(id3Tag.length, 4)
+    const padByte = id3Tag.length % 2 === 1 ? Buffer.from([0]) : Buffer.alloc(0)
+    const before = aiffChunk.found ? buffer.subarray(0, aiffChunk.offset) : buffer
+    const after = aiffChunk.found ? buffer.subarray(aiffChunk.paddedEnd) : Buffer.alloc(0)
+    const out = Buffer.concat([before, chunkHeader, id3Tag, padByte, after])
+    out.writeUInt32BE(out.length - 8, 4)
+    return out
+  }
+
+  const audio = tag ? buffer.subarray(tag.audioStart) : buffer
+  return Buffer.concat([id3Tag, audio])
 }
 
 /** Convenience wrapper used by exporters after copying a file. */

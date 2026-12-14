@@ -53,6 +53,7 @@ router.post('/analyze-mix', async (req, res) => {
       const result = await kimiAgent.processTask({
         type: 'analyze_mix_track',
         trackId,
+        userId: req.user.id,
         audioPath: track.path,
         options: { analysisType },
       })
@@ -108,6 +109,7 @@ router.post('/identify/:trackId', async (req, res) => {
     const identification = await kimiAgent.processTask({
       type: 'identify',
       trackId,
+      userId: req.user.id,
       audioPath: track.path,
       userPrompt: hints || '',
     })
@@ -141,6 +143,7 @@ router.post('/generate-cover/:trackId', async (req, res) => {
     const coverResult = await kimiAgent.processTask({
       type: 'generate_cover',
       trackId,
+      userId: req.user.id,
       audioPath: track.path,
       options: { style, vibe },
     })
@@ -183,6 +186,7 @@ router.post('/convert/:trackId', async (req, res) => {
     const conversion = await kimiAgent.processTask({
       type: 'convert',
       trackId,
+      userId: req.user.id,
       audioPath: track.path,
       params: { outputFormat: format, quality },
     })

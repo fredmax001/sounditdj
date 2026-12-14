@@ -102,7 +102,7 @@ export function parseAppleMusicXml(xmlContent) {
     if (!entry || typeof entry !== 'object') continue
     const sourceId = `apple-playlist-${entry['Playlist ID'] ?? library.playlists.length + 1}`
     const isFolder = Boolean(entry.Folder)
-    const itemTrackIds = (entry.Items || [])
+    const itemTrackIds = (entry['Playlist Items'] || entry.Items || [])
       .map((item) => trackIdMap.get(String(item?.['Track ID'])))
       .filter(Boolean)
     const playlist = createPlaylist({
@@ -128,8 +128,9 @@ export function parseAppleMusicXml(xmlContent) {
   // Parent links in iTunes XML are persistent IDs, not Playlist IDs.
   const persistentToSource = new Map()
   for (const entry of rawPlaylists) {
-    if (!entry?.['Persistent ID']) continue
-    persistentToSource.set(String(entry['Persistent ID']), playlistIdMap.get(String(entry['Playlist ID'])))
+    const persistentId = entry?.['Playlist Persistent ID'] || entry?.['Persistent ID']
+    if (!persistentId) continue
+    persistentToSource.set(String(persistentId), playlistIdMap.get(String(entry['Playlist ID'])))
   }
   for (const { playlist, parentPersistentId } of deferredParents) {
     playlist.parentId = persistentToSource.get(parentPersistentId) || null

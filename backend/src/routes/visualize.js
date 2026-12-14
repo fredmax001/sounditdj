@@ -124,6 +124,46 @@ router.post('/', upload.single('audio'), scanAudioUpload, async (req, res) => {
       }
     }
 
+    let logoPath = null
+    const logoData = req.body.logo
+    if (logoData && logoData.startsWith('data:image/')) {
+      try {
+        const matches = logoData.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/)
+        if (matches && matches.length === 3) {
+          const buffer = Buffer.from(matches[2], 'base64')
+          const rawSub = (matches[1].split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '')
+          const ext = rawSub === 'jpeg' ? 'jpg' : rawSub
+          const tempDir = path.join(__dirname, '../../temp')
+          fs.ensureDirSync(tempDir)
+          logoPath = path.join(tempDir, `${uuidv4()}.${ext}`)
+          fs.writeFileSync(logoPath, buffer)
+        }
+      } catch (err) {
+        console.error('Failed to decode logo image:', err)
+      }
+    }
+
+    let textLayers = []
+    if (req.body.textLayers) {
+      try {
+        const parsed = JSON.parse(req.body.textLayers)
+        if (Array.isArray(parsed)) textLayers = parsed.slice(0, 8)
+      } catch {
+        textLayers = []
+      }
+    }
+
+    let logoPosition = { x: 50, y: 18 }
+    if (req.body.logoPosition) {
+      try {
+        const parsed = JSON.parse(req.body.logoPosition)
+        if (parsed && typeof parsed === 'object') logoPosition = parsed
+      } catch {
+        logoPosition = { x: 50, y: 18 }
+      }
+    }
+    const logoSize = Math.max(5, Math.min(40, Number(req.body.logoSize) || 14))
+
     const jobId = uuidv4()
 
     activeJobs.set(jobId, {
@@ -140,6 +180,10 @@ router.post('/', upload.single('audio'), scanAudioUpload, async (req, res) => {
       primaryColor,
       secondaryColor,
       bgPath,
+      logoPath,
+      logoPosition,
+      logoSize,
+      textLayers,
     })
 
     createVisualization(jobId)
@@ -193,8 +237,13 @@ async function createVisualization(jobId) {
       height = 1080
     }
 
-    // 3. Map color & mode
-    const color = (job.primaryColor || '#7c3aed').startsWith('#') ? job.primaryColor : `#${job.primaryColor}`
+    // 3. Map color & mode safely
+    const normalizeHexColor = (raw, fallback) => {
+      const cleaned = String(raw || '').trim()
+      const withHash = cleaned.startsWith('#') ? cleaned : `#${cleaned}`
+      return /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(withHash) ? withHash : fallback
+    }
+    const color = normalizeHexColor(job.primaryColor, '#7c3aed')
     const canonicalType = VISUAL_TYPE_ALIASES[job.visualType] || job.visualType
     let mode = 'line'
     if (canonicalType === 'waveform') {
@@ -207,41 +256,73 @@ async function createVisualization(jobId) {
       mode = 'cline'
     }
 
-    // 4. Determine FFmpeg binary
+    // 4. Determine FFmpeg binary & quality CRF
     let ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg'
     if (!process.env.FFMPEG_PATH && fs.existsSync('/opt/homebrew/bin/ffmpeg')) {
       ffmpegPath = '/opt/homebrew/bin/ffmpeg'
     }
+    const crf = job.quality === 'high' ? '18' : job.quality === 'low' ? '28' : '23'
 
-    // 5. Construct args
-    let args = []
+    // 5. Construct filter graph with optional background, logo overlay & text layers
+    const inputs = []
+    let audioInputIdx = 1
     if (job.bgPath && fs.existsSync(job.bgPath)) {
-      args = [
-        '-y',
-        '-loop', '1',
-        '-i', job.bgPath,
-        '-i', job.audioPath,
-        '-filter_complex', `[1:a]showwaves=s=${width}x${height}:mode=${mode}:colors=${color}[v];[0:v][v]overlay=shortest=1`,
-        '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac',
-        '-c:v', 'libx264',
-        '-shortest',
-        outputPath
-      ]
+      inputs.push('-loop', '1', '-i', job.bgPath)
     } else {
-      args = [
-        '-y',
-        '-f', 'lavfi',
-        '-i', `color=c=black:s=${width}x${height}`,
-        '-i', job.audioPath,
-        '-filter_complex', `[1:a]showwaves=s=${width}x${height}:mode=${mode}:colors=${color}[v];[0:v][v]overlay=shortest=1`,
-        '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac',
-        '-c:v', 'libx264',
-        '-shortest',
-        outputPath
-      ]
+      inputs.push('-f', 'lavfi', '-i', `color=c=#00101D:s=${width}x${height}`)
     }
+    inputs.push('-i', job.audioPath)
+
+    const hasLogo = Boolean(job.logoPath && fs.existsSync(job.logoPath))
+    let logoInputIdx = null
+    if (hasLogo) {
+      logoInputIdx = 2
+      inputs.push('-loop', '1', '-i', job.logoPath)
+    }
+
+    const filterParts = [
+      `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}[bg]`,
+      `[${audioInputIdx}:a]showwaves=s=${width}x${height}:mode=${mode}:colors=${color}[wave]`,
+      `[bg][wave]overlay=shortest=1[v0]`,
+    ]
+    let currentLabel = 'v0'
+
+    if (hasLogo) {
+      const logoPx = Math.round((Math.min(width, height) * (job.logoSize || 14)) / 100)
+      const lx = Math.round((width * (job.logoPosition?.x ?? 50)) / 100 - logoPx / 2)
+      const ly = Math.round((height * (job.logoPosition?.y ?? 18)) / 100 - logoPx / 2)
+      filterParts.push(`[${logoInputIdx}:v]scale=${logoPx}:-1[logoScaled]`)
+      filterParts.push(`[${currentLabel}][logoScaled]overlay=${Math.max(0, lx)}:${Math.max(0, ly)}:shortest=1[vlogo]`)
+      currentLabel = 'vlogo'
+    }
+
+    for (const [idx, layer] of (job.textLayers || []).entries()) {
+      if (!layer?.text) continue
+      const textValue = layer.uppercase ? String(layer.text).toUpperCase() : String(layer.text)
+      const safeText = textValue.replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'")
+      const fontSize = Math.max(12, Math.min(180, Number(layer.size) || 48))
+      const fontColor = normalizeHexColor(layer.color, '#FFFFFF').replace(/^#/, '0x')
+      const xExpr = `w*${Math.max(0, Math.min(100, Number(layer.x ?? 50))) / 100}-text_w/2`
+      const yExpr = `h*${Math.max(0, Math.min(100, Number(layer.y ?? 85))) / 100}-text_h/2`
+      const nextLabel = `vt${idx}`
+      filterParts.push(`[${currentLabel}]drawtext=text='${safeText}':fontsize=${fontSize}:fontcolor=${fontColor}:x=${xExpr}:y=${yExpr}:shadowcolor=0x000000@0.6:shadowx=2:shadowy=2[${nextLabel}]`)
+      currentLabel = nextLabel
+    }
+
+    const args = [
+      '-y',
+      ...inputs,
+      '-filter_complex', filterParts.join(';'),
+      '-map', `[${currentLabel}]`,
+      '-map', `${audioInputIdx}:a`,
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-c:v', 'libx264',
+      '-crf', crf,
+      '-preset', job.quality === 'high' ? 'medium' : 'fast',
+      '-shortest',
+      outputPath,
+    ]
 
     // 6. Spawn FFmpeg
     const proc = spawn(ffmpegPath, args)
@@ -273,13 +354,9 @@ async function createVisualization(jobId) {
       })
     })
 
-    // Cleanup temp background image
-    if (job.bgPath) {
-      try {
-        await fs.unlink(job.bgPath)
-      } catch (err) {
-        console.error('Failed to cleanup temp background image:', err.message)
-      }
+    // Cleanup temp images
+    for (const p of [job.bgPath, job.logoPath]) {
+      if (p) await fs.unlink(p).catch(() => {})
     }
 
     job.status = 'completed'
@@ -288,14 +365,9 @@ async function createVisualization(jobId) {
     activeJobs.set(jobId, job)
   } catch (error) {
     console.error('Visualization error:', error)
-    
-    // Cleanup on error
-    if (job.bgPath) {
-      try {
-        await fs.unlink(job.bgPath)
-      } catch (err) {
-        // ignore
-      }
+
+    for (const p of [job.bgPath, job.logoPath]) {
+      if (p) await fs.unlink(p).catch(() => {})
     }
 
     job.status = 'error'

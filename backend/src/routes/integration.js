@@ -1,6 +1,7 @@
 import express from 'express'
 import axios from 'axios'
 
+import { assertSafeExternalUrl, sanitizeFileName } from '../security/uploadSecurity.js'
 import {
   ValidationError,
   assertNumber,
@@ -37,7 +38,7 @@ export function ensureRapidApiConfigured(res) {
   if (!key) {
     res.status(503).json({
       success: false,
-      error: 'Music integration is not configured. Set RAPIDAPI_KEY in backend/.env.',
+      error: 'Track recognition service is not configured on the server yet.',
     })
     return null
   }
@@ -1225,16 +1226,16 @@ router.get('/fallback/download', async (req, res) => {
 
 router.get('/download-file', async (req, res) => {
   try {
-    const url = assertString(req.query.url, 'url')
-    const filename = assertString(req.query.filename, 'filename')
-
-    console.log(`Proxying download from URL: ${url} as filename: ${filename}`)
+    const rawUrl = assertString(req.query.url, 'url')
+    const filename = sanitizeFileName(assertString(req.query.filename, 'filename'))
+    const safeUrl = await assertSafeExternalUrl(rawUrl)
 
     const response = await axios({
       method: 'get',
-      url,
+      url: safeUrl,
       responseType: 'stream',
       timeout: 30000,
+      maxRedirects: 0,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
       }
@@ -1247,6 +1248,9 @@ router.get('/download-file', async (req, res) => {
   } catch (error) {
     if (error instanceof ValidationError) {
       return sendValidationError(res, error)
+    }
+    if (/Blocked|Invalid download URL|Only HTTP/i.test(error?.message || '')) {
+      return res.status(400).json({ success: false, error: error.message })
     }
     console.error('Direct download proxy error:', error.message)
     res.status(502).json({

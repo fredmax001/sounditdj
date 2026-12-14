@@ -11,28 +11,32 @@ import {
   Share2,
   ExternalLink,
   Info,
-  FileAudio
+  FileAudio,
+  Trash2,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import usePlayerStore from '@store/playerStore'
+import useAuthStore from '@store/authStore'
 
-import axios from '../config/axios'
+import axios, { MEDIA_BASE_URL } from '../config/axios'
 
 const SoundItDJMixes = () => {
   const [activeTab, setActiveTab] = useState('explore')
   const [searchQuery, setSearchQuery] = useState('')
   const [uploadFile, setUploadFile] = useState(null)
   const [mixTitle, setMixTitle] = useState('')
+  const [mixGenre, setMixGenre] = useState('Electronic')
   const [mixes, setMixes] = useState([])
   const [isLoading, setIsLoading] = useState(true)
   const [isUploading, setIsUploading] = useState(false)
 
   const { setCurrentTrack, setIsPlaying } = usePlayerStore()
+  const currentUser = useAuthStore((s) => s.user)
 
   const fetchMixes = async () => {
     try {
       const response = await axios.get('/api/mixes')
-      setMixes(response.data)
+      setMixes(Array.isArray(response.data) ? response.data : [])
     } catch (error) {
       console.error('Error fetching mixes:', error)
       toast.error('Failed to load DJ Mixes')
@@ -45,6 +49,16 @@ const SoundItDJMixes = () => {
     fetchMixes()
   }, [])
 
+  const filteredMixes = mixes.filter((mix) => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return true
+    return (
+      String(mix.title || '').toLowerCase().includes(q) ||
+      String(mix.artist || mix.user_name || '').toLowerCase().includes(q) ||
+      String(mix.genre || '').toLowerCase().includes(q)
+    )
+  })
+
   const handlePlayMix = (mix) => {
     setCurrentTrack({
       id: `mix-${mix.id}`,
@@ -55,7 +69,36 @@ const SoundItDJMixes = () => {
       artwork: mix.artwork || 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?q=80&w=600&auto=format&fit=crop'
     })
     setIsPlaying(true)
+    axios.post(`/api/mixes/${mix.id}/play`).then((r) => {
+      setMixes((prev) => prev.map((m) => (m.id === mix.id ? { ...m, plays: r.data.plays } : m)))
+    }).catch(() => {})
     toast.success(`Playing ${mix.title}`)
+  }
+
+  const handleLikeMix = async (mix) => {
+    try {
+      const r = await axios.post(`/api/mixes/${mix.id}/like`)
+      setMixes((prev) => prev.map((m) => (m.id === mix.id ? { ...m, likes: r.data.likes } : m)))
+    } catch {
+      toast.error('Could not like mix')
+    }
+  }
+
+  const handleDeleteMix = async (mix) => {
+    if (!window.confirm(`Delete mix "${mix.title}"?`)) return
+    try {
+      await axios.delete(`/api/mixes/${mix.id}`)
+      setMixes((prev) => prev.filter((m) => m.id !== mix.id))
+      toast.success('Mix deleted')
+    } catch (err) {
+      toast.error(err?.response?.data?.error || 'Failed to delete mix')
+    }
+  }
+
+  const handleCopyRss = () => {
+    const rssUrl = `${MEDIA_BASE_URL}/api/mixes/rss`
+    navigator.clipboard?.writeText(rssUrl)
+    toast.success('Podcast RSS Feed URL copied!')
   }
 
   const handleFileChange = (e) => {
@@ -77,7 +120,7 @@ const SoundItDJMixes = () => {
     const formData = new FormData()
     formData.append('mix', uploadFile)
     formData.append('title', mixTitle)
-    formData.append('genre', 'Electronic')
+    formData.append('genre', mixGenre || 'Electronic')
     formData.append('description', '')
 
     axios.post('/api/mixes/upload', formData, {
@@ -184,10 +227,12 @@ const SoundItDJMixes = () => {
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
               {isLoading ? (
                  <div className="col-span-full text-center py-20 text-text-secondary">Loading Mixes...</div>
-              ) : mixes.length === 0 ? (
-                 <div className="col-span-full text-center py-20 text-text-secondary">No mixes available. Upload one!</div>
+              ) : filteredMixes.length === 0 ? (
+                 <div className="col-span-full text-center py-20 text-text-secondary">
+                   {searchQuery ? 'No mixes match your search.' : 'No mixes available. Upload one!'}
+                 </div>
               ) : (
-                mixes.map((mix) => (
+                filteredMixes.map((mix) => (
                   <div key={mix.id} className="bg-background-secondary rounded-3xl border border-brand-accent/10 overflow-hidden hover:border-brand-accent/30 transition-all group">
                     <div className="relative aspect-square">
                       <img src={mix.artwork || "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=400&q=80"} alt={mix.title} className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105" />
@@ -210,14 +255,35 @@ const SoundItDJMixes = () => {
                       <div className="flex items-center gap-4 text-text-muted text-sm font-medium">
                         <div className="flex items-center gap-1.5">
                           <Play className="w-4 h-4" />
-                          0
+                          {mix.plays || 0}
                         </div>
-                        <div className="flex items-center gap-1.5 hover:text-red-400 cursor-pointer transition-colors">
+                        <button
+                          onClick={() => handleLikeMix(mix)}
+                          className="flex items-center gap-1.5 hover:text-red-400 cursor-pointer transition-colors"
+                        >
                           <Heart className="w-4 h-4" />
-                          0
-                        </div>
-                        <div className="flex items-center gap-1.5 ml-auto hover:text-white cursor-pointer transition-colors">
-                          <Share2 className="w-4 h-4" />
+                          {mix.likes || 0}
+                        </button>
+                        <div className="flex items-center gap-2 ml-auto">
+                          {currentUser && String(mix.user_id) === String(currentUser.id) && (
+                            <button
+                              onClick={() => handleDeleteMix(mix)}
+                              title="Delete mix"
+                              className="hover:text-red-400 transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                          <button
+                            onClick={() => {
+                              navigator.clipboard?.writeText(`${MEDIA_BASE_URL}${mix.file_path}`)
+                              toast.success('Mix URL copied')
+                            }}
+                            title="Copy mix link"
+                            className="hover:text-white transition-colors"
+                          >
+                            <Share2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
                     </div>
@@ -303,11 +369,14 @@ const SoundItDJMixes = () => {
                 <div className="p-5 rounded-2xl bg-background-primary/40 border border-brand-accent/20 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                   <div>
                     <h4 className="text-white font-semibold mb-1">RSS Feed URL</h4>
-                    <p className="text-text-secondary text-sm font-mono bg-background-tertiary px-3 py-1 rounded inline-block">
-                      https://hearthis.at/soundit/podcast/rss
+                    <p className="text-text-secondary text-sm font-mono bg-background-tertiary px-3 py-1 rounded inline-block break-all">
+                      {`${MEDIA_BASE_URL}/api/mixes/rss`}
                     </p>
                   </div>
-                  <button className="px-4 py-2 bg-background-tertiary text-white rounded-lg hover:bg-brand-accent/20 hover:text-brand-accent transition-colors text-sm font-medium">
+                  <button
+                    onClick={handleCopyRss}
+                    className="px-4 py-2 bg-background-tertiary text-white rounded-lg hover:bg-brand-accent/20 hover:text-brand-accent transition-colors text-sm font-medium shrink-0"
+                  >
                     Copy Link
                   </button>
                 </div>

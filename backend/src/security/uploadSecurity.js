@@ -1,4 +1,6 @@
 import fs from 'fs-extra'
+import dns from 'dns'
+import net from 'net'
 import path from 'path'
 import { spawn } from 'child_process'
 import { open } from 'fs/promises'
@@ -14,11 +16,54 @@ const MAGIC_MIME_BY_SIGNATURE = [
   { mime: 'image/webp', test: (b) => b.slice(0, 4).toString('ascii') === 'RIFF' && b.slice(8, 12).toString('ascii') === 'WEBP' },
   { mime: 'audio/mpeg', test: (b) => b.slice(0, 3).toString('ascii') === 'ID3' || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0) },
   { mime: 'audio/wav', test: (b) => b.slice(0, 4).toString('ascii') === 'RIFF' && b.slice(8, 12).toString('ascii') === 'WAVE' },
+  { mime: 'audio/aiff', test: (b) => b.slice(0, 4).toString('ascii') === 'FORM' && (b.slice(8, 12).toString('ascii') === 'AIFF' || b.slice(8, 12).toString('ascii') === 'AIFC') },
   { mime: 'audio/flac', test: (b) => b.slice(0, 4).toString('ascii') === 'fLaC' },
   { mime: 'audio/ogg', test: (b) => b.slice(0, 4).toString('ascii') === 'OggS' },
   { mime: 'audio/mp4', test: (b) => b.slice(4, 8).toString('ascii') === 'ftyp' },
   { mime: 'audio/aac', test: (b) => b[0] === 0xff && (b[1] & 0xf0) === 0xf0 },
 ]
+
+export function isPrivateIpAddress(ip = '') {
+  const clean = String(ip || '').replace(/^::ffff:/i, '').trim()
+  if (!clean) return true
+  if (net.isIPv4(clean)) {
+    const parts = clean.split('.').map(Number)
+    const [a, b] = parts
+    if (a === 10 || a === 127 || a === 0) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    return false
+  }
+  const lower = clean.toLowerCase()
+  return lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80')
+}
+
+export async function assertSafeExternalUrl(rawUrl) {
+  let parsed
+  try {
+    parsed = new URL(String(rawUrl || ''))
+  } catch {
+    throw new Error('Invalid download URL')
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('Only HTTP/HTTPS URLs are allowed')
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error('Blocked private or local hostname')
+  }
+  if (net.isIP(host)) {
+    if (isPrivateIpAddress(host)) throw new Error('Blocked private IP address')
+    return parsed.toString()
+  }
+  const records = await dns.promises.lookup(host, { all: true })
+  if (!records.length || records.some((r) => isPrivateIpAddress(r.address))) {
+    throw new Error('Blocked internal DNS resolution')
+  }
+  return parsed.toString()
+}
 
 function safeUnlink(filePath) {
   try {
@@ -72,14 +117,30 @@ function runClamScan(filePath) {
 }
 
 async function hasMaliciousSignature(filePath) {
-  const buffer = await fs.readFile(filePath)
-  const content = buffer.toString('utf8')
+  const chunkSize = 64 * 1024
+  const overlap = EICAR_STRING.length - 1
+  const needle = Buffer.from(EICAR_STRING, 'ascii')
+  const fd = await open(filePath, 'r')
+  const buffer = Buffer.allocUnsafe(chunkSize + overlap)
+  let carry = Buffer.alloc(0)
+  let offset = 0
 
-  if (content.includes(EICAR_STRING)) {
-    return true
+  try {
+    while (true) {
+      if (carry.length) carry.copy(buffer, 0)
+      const { bytesRead } = await fd.read(buffer, carry.length, chunkSize, offset)
+      if (!bytesRead) break
+      const total = carry.length + bytesRead
+      if (buffer.subarray(0, total).indexOf(needle) !== -1) {
+        return true
+      }
+      offset += bytesRead
+      carry = total >= overlap ? Buffer.from(buffer.subarray(total - overlap, total)) : Buffer.alloc(0)
+    }
+    return false
+  } finally {
+    await fd.close()
   }
-
-  return false
 }
 
 async function detectMimeByMagic(filePath) {

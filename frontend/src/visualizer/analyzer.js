@@ -47,6 +47,7 @@ export class AudioBandAnalyzer {
     this.lastKickAt = 0
     this.frame = 0
     this.energySmoothing = 0.55
+    this.streamDestination = null
   }
 
   async attach(audioElement, preset = 'medium') {
@@ -68,7 +69,7 @@ export class AudioBandAnalyzer {
       this.timeData = new Uint8Array(this.analyser.fftSize)
     }
     if (this.source) {
-      try { this.source.disconnect() } catch {}
+      try { this.source.disconnect() } catch { /* ignore */ }
       this.source = null
     }
     try {
@@ -159,13 +160,26 @@ export class AudioBandAnalyzer {
     }
   }
 
+  getCaptureStream() {
+    if (!this.audioContext || !this.analyser || typeof this.audioContext.createMediaStreamDestination !== 'function') {
+      return null
+    }
+    if (!this.streamDestination) {
+      this.streamDestination = this.audioContext.createMediaStreamDestination()
+      this.analyser.connect(this.streamDestination)
+    }
+    return this.streamDestination.stream
+  }
+
   destroy() {
-    try { this.source?.disconnect() } catch {}
-    try { this.analyser?.disconnect() } catch {}
-    try { this.audioContext?.close() } catch {}
+    try { this.source?.disconnect() } catch { /* ignore */ }
+    try { this.analyser?.disconnect() } catch { /* ignore */ }
+    try { this.streamDestination?.disconnect?.() } catch { /* ignore */ }
+    try { this.audioContext?.close() } catch { /* ignore */ }
     this.audioContext = null
     this.analyser = null
     this.source = null
+    this.streamDestination = null
     this.audioElement = null
     this.frequencyData = null
     this.timeData = null

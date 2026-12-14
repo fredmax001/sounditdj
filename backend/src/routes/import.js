@@ -177,45 +177,41 @@ router.get('/discover/:source', async (req, res) => {
         break
       }
       case 'engine-dj': {
-        const engineDir = path.join(home, 'Music', 'Engine Library')
-        results = await scanDirForExts(engineDir, ['.db', '.m3u', '.m3u8'], 2)
-        break
-      }
-      case 'djay-pro': {
-        const djayDir = path.join(home, 'Music', 'djay')
-        results = await scanDirForExts(djayDir, ['.xml', '.m3u', '.m3u8'], 2)
-        break
-      }
-      case 'djxml': {
-        for (const dir of [path.join(home, 'Music'), path.join(home, 'Documents'), path.join(home, 'Downloads')]) {
-          results.push(...(await scanDirForExts(dir, ['.xml'], 2)))
+        const engineDirs = [
+          path.join(home, 'Music', 'Engine Library'),
+          path.join(home, 'Music', 'Engine Library', 'Database2'),
+        ]
+        for (const dir of engineDirs) {
+          results.push(...(await scanDirForExts(dir, ['.db', '.m3u', '.m3u8'], 2)))
         }
         break
       }
-      case 'traktor': {
-        const traktorDir = path.join(home, 'Documents', 'Native Instruments')
-        results = await scanDirForExts(traktorDir, ['.nml'], 2)
+      case 'djay-pro': {
+        const djayDirs = [
+          path.join(home, 'Music', 'djay'),
+          path.join(home, 'Music', 'djay Pro AI'),
+          path.join(home, 'Music', 'djay Pro'),
+        ]
+        for (const dir of djayDirs) {
+          results.push(...(await scanDirForExts(dir, ['.xml', '.m3u', '.m3u8', '.csv'], 2)))
+        }
         break
       }
-      case 'virtualdj': {
-        const vdjDir = path.join(home, 'Documents', 'VirtualDJ')
-        results = await scanDirForExts(vdjDir, ['.xml', '.m3u', '.m3u8'], 2)
-        break
-      }
+      case 'rekordbox-xml':
       case 'rekordbox': {
         const docsDir = path.join(home, 'Documents')
         const musicDir = path.join(home, 'Music')
         const pioDir = path.join(home, 'Music', 'PioneerDJ')
         const libPioDir = path.join(home, 'Library', 'Pioneer', 'rekordbox')
-        
+
         const docsXml = await scanDirForExts(docsDir, ['.xml'], 1)
         const musicXml = await scanDirForExts(musicDir, ['.xml'], 1)
         const pioXml = await scanDirForExts(pioDir, ['.xml'], 2)
-        const libPioXml = await scanDirForExts(libPioDir, ['.xml'], 2)
-        
+        const libPioXml = await scanDirForExts(libPioDir, ['.xml', '.pdb'], 2)
+
         results = [...docsXml, ...musicXml, ...pioXml, ...libPioXml].filter(item => {
           const lower = item.name.toLowerCase()
-          return lower.includes('rekordbox') || lower.includes('collection') || lower.includes('playlist') || lower.includes('smartlist')
+          return lower.includes('rekordbox') || lower.includes('collection') || lower.includes('playlist') || lower.includes('smartlist') || lower.endsWith('.pdb')
         })
         break
       }
@@ -298,6 +294,9 @@ router.post('/dj-software', upload.single('file'), async (req, res) => {
 
     let file = req.file
     if (!file && localPath) {
+      if (localPath.includes('\0') || /^\/(?:etc|proc|sys|dev|var\/run)(?:\/|$)/i.test(path.resolve(localPath))) {
+        return res.status(403).json({ error: 'Access to system paths is not allowed' })
+      }
       const exists = await fs.pathExists(localPath)
       if (!exists) {
         return res.status(404).json({ error: 'Local file not found' })
@@ -443,7 +442,7 @@ async function processImport(db, userId, playlistName, tracks, description, job 
 
   if (job) updateJobStage(job.id, 'save', 'running', 0)
 
-  // Create library entries for unmatched tracks so they appear in the playlist
+  const preparedTracks = []
   for (const imported of unmatched) {
     const trackId = uuidv4()
     const fileName = imported.filePath
@@ -467,23 +466,25 @@ async function processImport(db, userId, playlistName, tracks, description, job 
         if (exists) {
           const parsed = await musicMetadata.parseFile(imported.filePath)
           const common = parsed.common
-          
+
           title = common.title || title || path.basename(imported.filePath, path.extname(imported.filePath))
           artist = common.artist || artist || ''
           album = common.album || album || ''
           bpm = common.bpm || bpm || null
           key = common.key || key || ''
           duration = parsed.format.duration || duration || 0
-          
+
           if (common.genre) {
             genre = Array.isArray(common.genre) ? common.genre[0] : common.genre
           }
-          
+
           metadataJson = JSON.stringify(common)
 
           if (common.picture && common.picture.length > 0) {
             const picture = common.picture[0]
-            const artworkPath = path.join(__dirname, '../../uploads/artwork', `${uuidv4()}.jpg`)
+            const fmt = String(picture.format || '').toLowerCase()
+            const ext = fmt.includes('png') ? '.png' : fmt.includes('webp') ? '.webp' : fmt.includes('gif') ? '.gif' : '.jpg'
+            const artworkPath = path.join(__dirname, '../../uploads/artwork', `${uuidv4()}${ext}`)
             await fs.ensureDir(path.dirname(artworkPath))
             await fs.writeFile(artworkPath, picture.data)
             artwork = `/uploads/artwork/${path.basename(artworkPath)}`
@@ -494,69 +495,105 @@ async function processImport(db, userId, playlistName, tracks, description, job 
       }
     }
 
-    await db
-      .prepare(`INSERT INTO tracks (id, user_id, filename, original_name, path, title, artist, album, bpm, key, duration, artwork, metadata, genre)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(
-        trackId,
-        userId,
-        fileName,
-        imported.title || fileName,
-        filePath,
-        title,
-        artist,
-        album,
-        bpm,
-        key,
-        duration,
-        artwork,
-        metadataJson,
-        genre
-      )
-
-    createdTrackIds.push(trackId)
+    preparedTracks.push({
+      trackId,
+      fileName,
+      originalName: imported.title || fileName,
+      filePath,
+      title,
+      artist,
+      album,
+      bpm,
+      key,
+      duration,
+      artwork,
+      metadataJson,
+      genre,
+      cues: imported.cues || [],
+    })
   }
 
   const playlistId = uuidv4()
-  await db
-    .prepare('INSERT INTO playlists (id, user_id, name, description) VALUES (?, ?, ?, ?)')
-    .run(playlistId, userId, playlistName, description)
 
-  // Add matched tracks to playlist
-  for (let i = 0; i < matched.length; i++) {
-    await db
-      .prepare('INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)')
-      .run(playlistId, matched[i].trackId, i + 1)
-  }
-
-  // Add newly created tracks to playlist (after matched tracks)
-  for (let i = 0; i < createdTrackIds.length; i++) {
-    await db
-      .prepare('INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)')
-      .run(playlistId, createdTrackIds[i], matched.length + i + 1)
-  }
-
-  // Save cue points from imported tracks
   async function saveCues(trackId, cues) {
     if (!cues || cues.length === 0) return
+    const existingCues = await db.prepare('SELECT position, name FROM cue_points WHERE track_id = ? AND user_id = ?').all(trackId, userId)
+    const seen = new Set(existingCues.map((c) => `${Number(c.position || 0).toFixed(3)}|${c.name || ''}`))
     for (const cue of cues) {
-      const cueId = uuidv4()
+      const pos = Number(cue.position) || 0
+      const cueName = cue.name || 'Cue'
+      const sig = `${pos.toFixed(3)}|${cueName}`
+      if (seen.has(sig)) continue
+      seen.add(sig)
       await db
         .prepare('INSERT INTO cue_points (id, track_id, user_id, name, position, color) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(cueId, trackId, userId, cue.name || 'Cue', cue.position || 0, cue.color || '#EDC61E')
+        .run(uuidv4(), trackId, userId, cueName, pos, cue.color || '#EDC61E')
     }
   }
 
-  for (const item of matched) {
-    if (item.cues && item.cues.length > 0) {
-      await saveCues(item.trackId, item.cues)
+  await db.exec('BEGIN')
+  try {
+    for (const item of preparedTracks) {
+      await db
+        .prepare(`INSERT INTO tracks (id, user_id, filename, original_name, path, title, artist, album, bpm, key, duration, artwork, metadata, genre)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          item.trackId,
+          userId,
+          item.fileName,
+          item.originalName,
+          item.filePath,
+          item.title,
+          item.artist,
+          item.album,
+          item.bpm,
+          item.key,
+          item.duration,
+          item.artwork,
+          item.metadataJson,
+          item.genre
+        )
+      createdTrackIds.push(item.trackId)
     }
-  }
 
-  for (let i = 0; i < unmatched.length; i++) {
-    if (unmatched[i].cues && unmatched[i].cues.length > 0) {
-      await saveCues(createdTrackIds[i], unmatched[i].cues)
+    await db
+      .prepare('INSERT INTO playlists (id, user_id, name, description) VALUES (?, ?, ?, ?)')
+      .run(playlistId, userId, playlistName, description)
+
+    const seenPlaylistTrackIds = new Set()
+    let posCounter = 1
+    for (const item of matched) {
+      if (seenPlaylistTrackIds.has(item.trackId)) continue
+      seenPlaylistTrackIds.add(item.trackId)
+      await db
+        .prepare('INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)')
+        .run(playlistId, item.trackId, posCounter++)
     }
+
+    for (const id of createdTrackIds) {
+      if (seenPlaylistTrackIds.has(id)) continue
+      seenPlaylistTrackIds.add(id)
+      await db
+        .prepare('INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)')
+        .run(playlistId, id, posCounter++)
+    }
+
+    for (const item of matched) {
+      if (item.cues && item.cues.length > 0) {
+        await saveCues(item.trackId, item.cues)
+      }
+    }
+
+    for (const item of preparedTracks) {
+      if (item.cues && item.cues.length > 0) {
+        await saveCues(item.trackId, item.cues)
+      }
+    }
+
+    await db.exec('COMMIT')
+  } catch (txErr) {
+    await db.exec('ROLLBACK').catch(() => {})
+    throw txErr
   }
 
   const playlist = await db.prepare('SELECT * FROM playlists WHERE id = ?').get(playlistId)
@@ -715,10 +752,22 @@ function parseRekordboxXML(content) {
       for (const mark of markArray) {
         const start = parseFloat(mark.Start)
         if (!isNaN(start)) {
+          const rRaw = mark.Red !== undefined ? Number(mark.Red) : NaN
+          const gRaw = mark.Green !== undefined ? Number(mark.Green) : NaN
+          const bRaw = mark.Blue !== undefined ? Number(mark.Blue) : NaN
+          let color = '#EDC61E'
+          if (Number.isFinite(rRaw) && Number.isFinite(gRaw) && Number.isFinite(bRaw)) {
+            const scale = rRaw <= 1 && gRaw <= 1 && bRaw <= 1 ? 255 : 1
+            const hex = (n) => Math.max(0, Math.min(255, Math.round(n * scale))).toString(16).padStart(2, '0').toUpperCase()
+            color = `#${hex(rRaw)}${hex(gRaw)}${hex(bRaw)}`
+          }
+          const num = Number(mark.Num)
           cues.push({
-            name: mark.Name || `Cue ${mark.Num || cues.length + 1}`,
+            name: mark.Name || `Cue ${Number.isFinite(num) && num >= 0 ? num + 1 : cues.length + 1}`,
             position: start,
-            color: mark.Red === '1' ? '#FF0000' : mark.Blue === '1' ? '#0000FF' : mark.Green === '1' ? '#00FF00' : '#EDC61E',
+            kind: num === -1 ? 'memory' : 'hot',
+            slot: Number.isFinite(num) && num >= 0 ? num + 1 : null,
+            color,
           })
         }
       }

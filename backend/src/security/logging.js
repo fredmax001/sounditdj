@@ -12,12 +12,14 @@ fs.ensureDirSync(logsDir)
 const securityLogPath = path.join(logsDir, 'security.log')
 const auditLogPath = path.join(logsDir, 'audit.log')
 
-function getClientIp(req) {
-  const forwardedFor = req.headers['x-forwarded-for']
-  if (forwardedFor) {
-    return String(forwardedFor).split(',')[0].trim()
-  }
-  return req.ip || req.socket?.remoteAddress || 'unknown'
+export function getTrustedClientIp(req) {
+  return req?.ip || req?.socket?.remoteAddress || 'unknown'
+}
+
+export function redactSensitiveUrlParams(rawUrl = '') {
+  const url = String(rawUrl || '')
+  if (!url.includes('?')) return url
+  return url.replace(/([?&])(token|access_token|code)=([^&]+)/gi, '$1$2=[REDACTED]')
 }
 
 function writeJsonLine(filePath, payload) {
@@ -42,10 +44,10 @@ export function requestLogger(req, res, next) {
       requestId: req.requestId,
       timestamp: new Date().toISOString(),
       method: req.method,
-      path: req.originalUrl,
+      path: redactSensitiveUrlParams(req.originalUrl),
       statusCode: res.statusCode,
       durationMs: Date.now() - startedAt,
-      ip: getClientIp(req),
+      ip: getTrustedClientIp(req),
       userId: req.user?.id || null,
       userAgent: req.headers['user-agent'] || null,
     })
@@ -59,7 +61,7 @@ export function logSecurityEvent(type, details = {}, req = null) {
     type,
     timestamp: new Date().toISOString(),
     requestId: req?.requestId || null,
-    ip: req ? getClientIp(req) : null,
+    ip: req ? getTrustedClientIp(req) : null,
     userId: req?.user?.id || null,
     ...details,
   })

@@ -21,18 +21,29 @@ function mimeTypeForExt(ext) {
     }
 }
 
+const ALLOWED_MEDIA_EXTS = new Set(['.mp3', '.wav', '.flac', '.aiff', '.aif', '.m4a', '.mp4', '.ogg', '.aac', '.opus', '.webm'])
+
 // Stream a track by id. Supports Range header for seeking.
 router.get('/track/:id', async (req, res) => {
     try {
-        const id = req.params.id
+        const id = String(req.params.id || '').trim()
+        if (!id || id.length > 128) return res.status(400).json({ error: 'Invalid track ID' })
         const db = req.app.locals.db
         const track = await db.prepare('SELECT * FROM tracks WHERE id = ? AND user_id = ?').get(id, req.user.id)
         if (!track) return res.status(404).json({ error: 'Track not found' })
 
+        const uploadsTracksDir = path.resolve(__dirname, '../..', 'uploads', 'tracks')
         let filePath = track.path
         // If path points to uploads filename (legacy), fall back to uploads dir
         if (!filePath || filePath.startsWith('/uploads') || filePath === `/uploads/tracks/${track.filename}`) {
-            filePath = path.join(__dirname, '../..', 'uploads', 'tracks', track.filename)
+            filePath = path.resolve(uploadsTracksDir, path.basename(String(track.filename || '')))
+        } else {
+            filePath = path.resolve(String(filePath))
+        }
+
+        const ext = path.extname(filePath).toLowerCase()
+        if (!ALLOWED_MEDIA_EXTS.has(ext)) {
+            return res.status(403).json({ error: 'Unsupported media file type' })
         }
 
         const exists = await fsExtra.pathExists(filePath)
@@ -42,7 +53,6 @@ router.get('/track/:id', async (req, res) => {
         const total = stat.size
         const range = req.headers.range
 
-        const ext = path.extname(filePath)
         const contentType = mimeTypeForExt(ext)
 
         if (range) {

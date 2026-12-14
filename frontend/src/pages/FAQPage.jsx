@@ -86,7 +86,7 @@ export default function FAQPage() {
               Frequently Asked <span className="text-brand-accent">Questions</span>
             </h1>
             <p className="text-text-secondary max-w-xl mx-auto">
-              Everything you need to know about Sound It DJ. Can't find the answer you're looking for? Reach out on our Contact page.
+              Everything you need to know about Sound It DJ. Can&apos;t find the answer you&apos;re looking for? Reach out on our Contact page.
             </p>
           </div>
 

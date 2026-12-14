@@ -6,6 +6,8 @@ dist/
 frontend/dist/
 electron/dist/
 electron/frontend-dist/
+electron/rekordbox-bridge/.build/
+electron/rekordbox-bridge/bin/
 *.tgz
 *.tgz.sha256
 
@@ -21,7 +23,10 @@ backend/uploads/
 backend/temp/
 backend/logs/
 backend/database/*.db
-backend/database/*.sqlite
+backend/database/*.db-shm
+backend/database/*.db-wal
+backend/database/*.sqlite*
+exports/
 *.log
 npm-debug.log*
 .tmp-test/

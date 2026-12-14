@@ -85,10 +85,11 @@ export function analysisHash(mediaPath = '') {
 }
 
 /** Build the USB analysis path recorded in the PDB track row. */
-export function analysisPathForMediaPath(mediaPath = '') {
+export function analysisPathForMediaPath(mediaPath = '', prefix = PDB_ANALYSIS_PREFIX) {
   const hash = analysisHash(mediaPath)
   const page = (hash % 2000) + 1
-  return `${PDB_ANALYSIS_PREFIX}/P${page.toString(16).toUpperCase().padStart(3, '0')}/${hash
+  const cleanPrefix = String(prefix || PDB_ANALYSIS_PREFIX).replace(/\/+$/, '')
+  return `${cleanPrefix}/P${page.toString(16).toUpperCase().padStart(3, '0')}/${hash
     .toString(16)
     .toUpperCase()
     .padStart(8, '0')}/ANLZ0000.DAT`
@@ -310,8 +311,54 @@ function buildPwv4(entries = []) {
   return section('PWV4', 24, [u32(6), u32(entries.length), u32(0), bytes])
 }
 
-function neutralWaveform(length = 400) {
-  return Buffer.alloc(length, 0x00)
+function buildWaveformPreview(track = {}, length = 400) {
+  if (length <= 0) return Buffer.alloc(0)
+  const raw = track?.waveformData ?? track?.sourceMeta?.waveformData
+  let source = null
+  if (Array.isArray(raw) && raw.length) {
+    source = raw
+  } else if (typeof raw === 'string' && raw.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed) && parsed.length) source = parsed
+    } catch {
+      source = null
+    }
+  }
+  const out = Buffer.alloc(length)
+  if (source) {
+    for (let i = 0; i < length; i += 1) {
+      const idx = Math.min(source.length - 1, Math.floor((i / length) * source.length))
+      const val = Number(source[idx])
+      const height = Number.isFinite(val) ? clampHeight(val <= 1 ? val * 31 : val, 31) : 12
+      out[i] = height
+    }
+    return out
+  }
+  // Derive a clean non-zero envelope from track energy/bpm when waveform data wasn't cached
+  const energy = Math.max(0.2, Math.min(1, Number(track?.energy ?? 0.65)))
+  const bpm = Number(track?.bpm || 124)
+  for (let i = 0; i < length; i += 1) {
+    const env = Math.sin((i / length) * Math.PI) * 0.55 + 0.45
+    const pulse = 0.65 + 0.35 * Math.abs(Math.sin((i / length) * (bpm / 12) * Math.PI))
+    out[i] = Math.max(2, Math.min(31, Math.round(env * pulse * energy * 31)))
+  }
+  return out
+}
+
+function clampHeight(val, max = 31) {
+  return Math.max(0, Math.min(max, Math.round(val)))
+}
+
+function buildPwv3Preview(track = {}, length = 400) {
+  const monochrome = buildWaveformPreview(track, length)
+  const out = Buffer.alloc(length)
+  for (let i = 0; i < length; i += 1) {
+    const height = Math.min(31, monochrome[i] || 0)
+    const whiteness = Math.min(7, Math.round((height / 31) * 5) + 1)
+    out[i] = ((whiteness & 0x07) << 5) | (height & 0x1f)
+  }
+  return out
 }
 
 function cueColorHex(cue) {
@@ -429,8 +476,8 @@ export function buildAnlzDat(track, mediaPath, options = {}) {
   const sections = [
     buildPpth(mediaPath),
     buildPqtz(entries),
-    buildPwav(neutralWaveform(options.previewLength || 400)),
-    buildPwv2(neutralWaveform(options.preview2Length || 100)),
+    buildPwav(buildWaveformPreview(track, options.previewLength || 400)),
+    buildPwv2(buildWaveformPreview(track, options.preview2Length || 100)),
     buildPcob(1, lists.hot),
     buildPcob(0, lists.memory),
   ]
@@ -445,7 +492,7 @@ export function buildAnlzExt(track, mediaPath, options = {}) {
   const lists = cueLists(track)
   const sections = [
     buildPpth(mediaPath),
-    buildPwv3(neutralWaveform(options.preview3Length || 400)),
+    buildPwv3(buildPwv3Preview(track, options.preview3Length || 400)),
     buildPcob(1, []),
     buildPcob(0, []),
     buildPco2(1, lists.hot),

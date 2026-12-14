@@ -40,6 +40,9 @@ export async function ensureMigrationSchema(db) {
   await ensureColumn('tracks', 'streaming', 'INTEGER DEFAULT 0')
   await ensureColumn('tracks', 'protected', 'INTEGER DEFAULT 0')
   await ensureColumn('tracks', 'beatgrid', 'TEXT')
+  await ensureColumn('tracks', 'file_hash', 'TEXT')
+  await ensureColumn('tracks', 'mtime_ms', 'REAL')
+  await ensureColumn('tracks', 'waveform_peaks', 'TEXT')
 
   await ensureColumn('cue_points', 'kind', "TEXT DEFAULT 'hot'")
   await ensureColumn('cue_points', 'slot', 'INTEGER')
@@ -128,10 +131,131 @@ export async function ensureMigrationSchema(db) {
     )
   `)
 
+  // Intelligent Duplicate Management & Safe Consolidation Tables
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS duplicate_groups (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      category TEXT NOT NULL,
+      title TEXT,
+      artist TEXT,
+      master_track_id TEXT,
+      recommended_master_id TEXT,
+      auto_merge_allowed INTEGER DEFAULT 1,
+      status TEXT DEFAULT 'open',
+      summary TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `)
+
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS duplicate_locations (
+      id TEXT PRIMARY KEY,
+      group_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      track_id TEXT NOT NULL,
+      original_path TEXT NOT NULL,
+      original_filename TEXT,
+      original_folder TEXT,
+      file_hash TEXT,
+      audio_fingerprint TEXT,
+      file_size INTEGER,
+      format TEXT,
+      bitrate INTEGER,
+      sample_rate INTEGER,
+      bit_depth INTEGER,
+      quality_score REAL,
+      quality_details TEXT,
+      device_name TEXT,
+      is_external INTEGER DEFAULT 0,
+      is_online INTEGER DEFAULT 1,
+      dj_references TEXT,
+      playlist_refs TEXT,
+      cue_snapshot TEXT,
+      is_master INTEGER DEFAULT 0,
+      status TEXT DEFAULT 'active',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (group_id) REFERENCES duplicate_groups(id) ON DELETE CASCADE
+    )
+  `)
+
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS consolidation_jobs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      strategy TEXT NOT NULL,
+      redirection_mode TEXT DEFAULT 'reference_repair',
+      destination_dir TEXT,
+      quarantine_dir TEXT,
+      backup_dir TEXT,
+      status TEXT DEFAULT 'pending',
+      report TEXT,
+      error TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      completed_at DATETIME
+    )
+  `)
+
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS quarantine_entries (
+      id TEXT PRIMARY KEY,
+      job_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      group_id TEXT,
+      track_id TEXT,
+      master_track_id TEXT,
+      master_path TEXT,
+      original_path TEXT NOT NULL,
+      quarantine_path TEXT NOT NULL,
+      file_hash TEXT,
+      file_size INTEGER,
+      dj_references TEXT,
+      playlist_refs TEXT,
+      status TEXT DEFAULT 'quarantined',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      restored_at DATETIME,
+      purged_at DATETIME,
+      FOREIGN KEY (job_id) REFERENCES consolidation_jobs(id) ON DELETE CASCADE
+    )
+  `)
+
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS consolidation_pending_ops (
+      id TEXT PRIMARY KEY,
+      job_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      group_id TEXT,
+      track_id TEXT,
+      original_path TEXT NOT NULL,
+      master_path TEXT NOT NULL,
+      device_name TEXT,
+      payload TEXT,
+      status TEXT DEFAULT 'pending_offline',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      resolved_at DATETIME
+    )
+  `)
+
   await db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_path ON tracks(path)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_bpm ON tracks(bpm)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_key ON tracks(key)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_file_hash ON tracks(file_hash)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_missing ON tracks(missing)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlist_id, position)')
   await db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source, source_id)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_user ON tracks(user_id)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_cues_track ON cue_points(track_id)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_playlists_user ON playlists(user_id)')
   await db.exec('CREATE INDEX IF NOT EXISTS idx_loops_track ON track_loops(track_id)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_library_sources_user ON library_sources(user_id)')
   await db.exec('CREATE INDEX IF NOT EXISTS idx_migration_jobs_user ON migration_jobs(user_id)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_dup_groups_user ON duplicate_groups(user_id)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_dup_locs_group ON duplicate_locations(group_id)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_quarantine_job ON quarantine_entries(job_id)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_pending_ops_user ON consolidation_pending_ops(user_id, status)')
 }
 
 export function trackColumnPayload(track) {
@@ -386,7 +510,8 @@ export async function backupDatabase(dbPath, backupDir, label = 'manual') {
   if (!(await fs.pathExists(dbPath))) throw new Error('Database file does not exist')
   await fs.ensureDir(backupDir)
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const destination = path.join(backupDir, `ricks-${timestamp}-${label}.db`)
+  const safeLabel = String(label || 'manual').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'manual'
+  const destination = path.join(backupDir, `ricks-${timestamp}-${safeLabel}.db`)
   await fs.copy(dbPath, destination)
   const stat = await fs.stat(destination)
   return { path: destination, size: stat.size }
@@ -418,4 +543,162 @@ export async function setJobState(db, jobId, patch = {}) {
   fields.push('updated_at = CURRENT_TIMESTAMP')
   values.push(jobId)
   await db.prepare(`UPDATE migration_jobs SET ${fields.join(', ')} WHERE id = ?`).run(...values)
+}
+
+export async function applySqlitePerformancePragmas(db) {
+  await db.exec('PRAGMA journal_mode = WAL;')
+  await db.exec('PRAGMA synchronous = NORMAL;')
+  await db.exec('PRAGMA cache_size = -64000;')
+  await db.exec('PRAGMA temp_store = MEMORY;')
+}
+
+/**
+ * Insert/upsert tracks in chunked transactions (500 rows per batch) so
+ * large 25,000+ track imports don't commit per-row or stall the event loop.
+ */
+export async function batchInsertTracks(db, userId, tracks = [], chunkSize = 500) {
+  let inserted = 0
+  const sql = `
+    INSERT INTO tracks (
+      id, user_id, filename, original_name, path, title, artist, album,
+      bpm, key, duration, artwork, metadata, source, source_id, comment,
+      color, year, bitrate, sample_rate, file_size, track_number, missing,
+      file_hash, mtime_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `
+  for (let i = 0; i < tracks.length; i += chunkSize) {
+    const chunk = tracks.slice(i, i + chunkSize)
+    await db.exec('BEGIN IMMEDIATE')
+    try {
+      const stmt = db.prepare(sql)
+      for (const track of chunk) {
+        const col = trackColumnPayload(track)
+        const id = track.id || uuidv4()
+        await stmt.run(
+          id,
+          userId,
+          col.filename,
+          col.original_name,
+          col.path,
+          col.title,
+          col.artist,
+          col.album,
+          col.bpm,
+          col.key,
+          col.duration,
+          col.artwork,
+          col.metadata,
+          col.source,
+          col.source_id,
+          col.comment,
+          col.color,
+          col.year,
+          col.bitrate,
+          col.sample_rate,
+          col.file_size,
+          col.track_number,
+          col.missing,
+          track.fileHash || track.file_hash || null,
+          track.mtimeMs || track.mtime_ms || null
+        )
+        inserted += 1
+      }
+      await db.exec('COMMIT')
+    } catch (err) {
+      await db.exec('ROLLBACK').catch(() => {})
+      throw err
+    }
+  }
+  return inserted
+}
+
+export async function batchInsertPlaylistTracks(db, playlistId, entries = [], chunkSize = 500) {
+  let inserted = 0
+  const sql = 'INSERT OR REPLACE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)'
+  for (let i = 0; i < entries.length; i += chunkSize) {
+    const chunk = entries.slice(i, i + chunkSize)
+    await db.exec('BEGIN IMMEDIATE')
+    try {
+      const stmt = db.prepare(sql)
+      for (let idx = 0; idx < chunk.length; idx += 1) {
+        const item = chunk[idx]
+        const trackId = typeof item === 'object' ? item.trackId : item
+        const position = typeof item === 'object' && Number.isFinite(item.position) ? item.position : i + idx + 1
+        await stmt.run(playlistId, trackId, position)
+        inserted += 1
+      }
+      await db.exec('COMMIT')
+    } catch (err) {
+      await db.exec('ROLLBACK').catch(() => {})
+      throw err
+    }
+  }
+  return inserted
+}
+
+const ALLOWED_WINDOW_SORT = new Map([
+  ['title', 'title'],
+  ['artist', 'artist'],
+  ['album', 'album'],
+  ['bpm', 'bpm'],
+  ['key', 'key'],
+  ['duration', 'duration'],
+  ['year', 'year'],
+  ['dateAdded', 'created_at'],
+])
+
+/**
+ * Windowed/paginated query selecting only lightweight visible table columns
+ * (avoids loading heavy JSON blobs/cues/beatgrids until a track is selected).
+ */
+export async function queryTracksWindowed(db, {
+  userId,
+  offset = 0,
+  limit = 100,
+  search = '',
+  sortBy = 'created_at',
+  sortOrder = 'desc',
+} = {}) {
+  const safeCol = ALLOWED_WINDOW_SORT.get(sortBy) || 'created_at'
+  const safeDir = String(sortOrder).toLowerCase() === 'asc' ? 'ASC' : 'DESC'
+  const where = ['user_id = ?']
+  const params = [userId]
+
+  if (search && String(search).trim()) {
+    const pattern = `%${String(search).trim()}%`
+    where.push('(title LIKE ? OR artist LIKE ? OR album LIKE ? OR key LIKE ?)')
+    params.push(pattern, pattern, pattern, pattern)
+  }
+
+  const sql = `
+    SELECT id, filename, path, title, artist, album, bpm, key, duration,
+           artwork, year, bitrate, sample_rate, file_size, missing, created_at
+    FROM tracks
+    WHERE ${where.join(' AND ')}
+    ORDER BY ${safeCol} ${safeDir}
+    LIMIT ? OFFSET ?
+  `
+  return db.prepare(sql).all(...params, Math.max(1, Math.min(1000, Number(limit) || 100)), Math.max(0, Number(offset) || 0))
+}
+
+/**
+ * Load cues, loops, and beatgrid on demand when a single track is inspected/loaded.
+ */
+export async function getTrackPerformanceDetails(db, trackId, userId = null) {
+  const trackRow = await db.prepare('SELECT id, beatgrid, waveform_peaks, metadata FROM tracks WHERE id = ?').get(trackId)
+  const cues = userId
+    ? await db.prepare('SELECT * FROM cue_points WHERE track_id = ? AND user_id = ? ORDER BY position ASC').all(trackId, userId)
+    : await db.prepare('SELECT * FROM cue_points WHERE track_id = ? ORDER BY position ASC').all(trackId)
+  const loops = userId
+    ? await db.prepare('SELECT * FROM track_loops WHERE track_id = ? AND user_id = ? ORDER BY start_position ASC').all(trackId, userId)
+    : await db.prepare('SELECT * FROM track_loops WHERE track_id = ? ORDER BY start_position ASC').all(trackId)
+  let beatgrid = null
+  if (trackRow?.beatgrid) {
+    try { beatgrid = JSON.parse(trackRow.beatgrid) } catch { beatgrid = null }
+  }
+  let waveformPeaks = null
+  if (trackRow?.waveform_peaks) {
+    try { waveformPeaks = JSON.parse(trackRow.waveform_peaks) } catch { waveformPeaks = null }
+  }
+  return { cues, loops, beatgrid, waveformPeaks }
 }

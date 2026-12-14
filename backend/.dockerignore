@@ -1,0 +1,17 @@
+node_modules/
+.env
+.env.*
+!.env.example
+database/*.db
+database/*.db-shm
+database/*.db-wal
+database/*.sqlite*
+uploads/
+temp/
+logs/
+processed/
+covers/
+test/
+*.log
+npm-debug.log*
+.DS_Store

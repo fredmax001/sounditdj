@@ -61,13 +61,13 @@ export default function AboutPage() {
               <div>
                 <h2 className="text-2xl font-bold mb-2">Our Mission</h2>
                 <p className="text-text-secondary leading-relaxed">
-                  Our mission is simple: help DJs spend less time managing music and more time performing. Whether you're preparing for a club set, organizing thousands of tracks, building playlists, or generating tracklists for recorded mixes, Sound It DJ provides the tools needed to streamline your workflow.
+                  Our mission is simple: help DJs spend less time managing music and more time performing. Whether you&apos;re preparing for a club set, organizing thousands of tracks, building playlists, or generating tracklists for recorded mixes, Sound It DJ provides the tools needed to streamline your workflow.
                 </p>
               </div>
             </div>
             <div className="mt-8 p-6 bg-background-primary rounded-xl border border-border">
               <blockquote className="text-xl italic text-text-primary leading-relaxed">
-                "Technology should help DJs spend less time managing music and more time playing it."
+                &ldquo;Technology should help DJs spend less time managing music and more time playing it.&rdquo;
               </blockquote>
               <p className="mt-4 text-brand-accent font-semibold">— Fred Max, Founder</p>
             </div>
@@ -129,7 +129,7 @@ export default function AboutPage() {
                 Sound It DJ was created to give DJs a single platform where they can organize their music, analyze mixes, manage playlists, identify tracks, convert audio, and move seamlessly between DJ ecosystems such as Rekordbox, Serato, Traktor, and VirtualDJ.
               </p>
               <p>
-                Fred's goal is to build tools that save DJs time, improve organization, and help artists focus on what matters most — creating unforgettable musical experiences.
+                Fred&apos;s goal is to build tools that save DJs time, improve organization, and help artists focus on what matters most — creating unforgettable musical experiences.
               </p>
               <p>
                 Today, Sound It DJ continues to evolve as a professional desktop application designed for DJs, music collectors, radio presenters, podcast creators, and audio professionals worldwide.

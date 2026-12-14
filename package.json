@@ -33,8 +33,6 @@
   "author": "FMX DJ",
   "license": "MIT",
   "dependencies": {
-    "7zip-bin": "^5.2.0",
-    "app-builder-bin": "^4.2.0",
     "electron": "^28.3.3",
     "electron-builder": "^24.13.3"
   }

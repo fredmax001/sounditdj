@@ -9,6 +9,8 @@ function normalizeHistoryEntry(entry) {
   }
 }
 
+let activePollTimer = null
+
 const useAnalyzerStore = create((set, get) => ({
   // Analysis state
   isAnalyzing: false,
@@ -16,6 +18,7 @@ const useAnalyzerStore = create((set, get) => ({
   analysisStage: '',
   analysisError: null,
   currentJobId: null,
+  currentAnalysisId: null,
 
   // Results
   analysisResults: null,
@@ -34,8 +37,26 @@ const useAnalyzerStore = create((set, get) => ({
   setAnalysisError: (error) => set({ analysisError: error }),
   setCurrentJobId: (jobId) => set({ currentJobId: jobId }),
 
+  selectHistoryItem: (item) => {
+    if (!item) return
+    set({
+      isAnalyzing: false,
+      analysisError: null,
+      currentAnalysisId: item.id || null,
+      analysisResults: item,
+      tracklist: Array.isArray(item.tracklist) ? item.tracklist : [],
+      detectedBpm: item.bpm || null,
+      detectedKey: item.key || null,
+      segments: Array.isArray(item.segments) ? item.segments : [],
+    })
+  },
+
   // Start analysis
   startAnalysis: async (file) => {
+    if (activePollTimer) {
+      clearTimeout(activePollTimer)
+      activePollTimer = null
+    }
     const formData = new FormData()
     formData.append('mix', file)
 
@@ -45,6 +66,7 @@ const useAnalyzerStore = create((set, get) => ({
       analysisStage: 'uploading',
       analysisError: null,
       analysisResults: null,
+      currentAnalysisId: null,
       tracklist: [],
     })
 
@@ -55,10 +77,7 @@ const useAnalyzerStore = create((set, get) => ({
 
       const { jobId } = response.data
       set({ currentJobId: jobId })
-
-      // Start polling for status
       get().pollAnalysisStatus(jobId)
-
       return jobId
     } catch (error) {
       set({
@@ -71,24 +90,25 @@ const useAnalyzerStore = create((set, get) => ({
 
   // Start analysis from URL
   startAnalysisUrl: async (audioUrl) => {
+    if (activePollTimer) {
+      clearTimeout(activePollTimer)
+      activePollTimer = null
+    }
     set({
       isAnalyzing: true,
       analysisProgress: 0,
       analysisStage: 'uploading',
       analysisError: null,
       analysisResults: null,
+      currentAnalysisId: null,
       tracklist: [],
     })
 
     try {
       const response = await axios.post('/api/analyze/url', { audioUrl })
-
       const { jobId } = response.data
       set({ currentJobId: jobId })
-
-      // Start polling for status
       get().pollAnalysisStatus(jobId)
-
       return jobId
     } catch (error) {
       set({
@@ -102,9 +122,11 @@ const useAnalyzerStore = create((set, get) => ({
   // Poll analysis status
   pollAnalysisStatus: async (jobId) => {
     const poll = async () => {
+      if (get().currentJobId !== jobId) return true
       try {
         const response = await axios.get(`/api/analyze/status/${jobId}`)
         const { status, progress, stage, results } = response.data
+        if (get().currentJobId !== jobId) return true
 
         set({
           analysisProgress: progress,
@@ -112,6 +134,7 @@ const useAnalyzerStore = create((set, get) => ({
         })
 
         if (status === 'completed') {
+          activePollTimer = null
           set({
             isAnalyzing: false,
             analysisProgress: 100,
@@ -121,12 +144,10 @@ const useAnalyzerStore = create((set, get) => ({
             detectedKey: results.key,
             segments: results.segments || [],
           })
-          // Add to history
-          set((state) => ({
-            analysisHistory: [results, ...state.analysisHistory].slice(0, 20),
-          }))
+          await get().fetchHistory()
           return true
         } else if (status === 'error') {
+          activePollTimer = null
           set({
             isAnalyzing: false,
             analysisError: results?.error || 'Analysis failed',
@@ -134,10 +155,10 @@ const useAnalyzerStore = create((set, get) => ({
           return true
         }
 
-        // Continue polling
-        setTimeout(poll, 1000)
+        activePollTimer = setTimeout(poll, 1000)
         return false
       } catch (error) {
+        activePollTimer = null
         set({
           isAnalyzing: false,
           analysisError: error.message,
@@ -150,24 +171,30 @@ const useAnalyzerStore = create((set, get) => ({
   },
 
   // Clear current analysis
-  clearAnalysis: () =>
+  clearAnalysis: () => {
+    if (activePollTimer) {
+      clearTimeout(activePollTimer)
+      activePollTimer = null
+    }
     set({
       isAnalyzing: false,
       analysisProgress: 0,
       analysisStage: '',
       analysisError: null,
       currentJobId: null,
+      currentAnalysisId: null,
       analysisResults: null,
       tracklist: [],
       detectedBpm: null,
       detectedKey: null,
       segments: [],
-    }),
+    })
+  },
 
   // Export tracklist
   exportTracklist: (format = 'txt') => {
     const { tracklist } = get()
-    
+
     let content = ''
     if (format === 'txt') {
       content = tracklist
@@ -206,13 +233,23 @@ const useAnalyzerStore = create((set, get) => ({
     }
   },
 
-  // Update track in tracklist
+  // Update track in tracklist and persist if viewing saved record
   updateTrack: (index, updates) => {
     set((state) => ({
       tracklist: state.tracklist.map((track, i) =>
         i === index ? { ...track, ...updates } : track
       ),
     }))
+  },
+
+  persistTracklistEdits: async () => {
+    const { currentAnalysisId, tracklist } = get()
+    if (!currentAnalysisId) return
+    try {
+      await axios.put(`/api/analyze/history/${currentAnalysisId}`, { tracklist })
+    } catch {
+      // ignore offline
+    }
   },
 }))
 

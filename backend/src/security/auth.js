@@ -1,15 +1,33 @@
 import jwt from 'jsonwebtoken'
 
-const JWT_SECRET = process.env.JWT_SECRET || 'ricks-dj-secret-key'
-const JWT_ISSUER = process.env.JWT_ISSUER || 'ricks-dj'
-const JWT_AUDIENCE = process.env.JWT_AUDIENCE || 'ricks-dj-api'
-const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '2h'
+function getJwtSecret() {
+  return process.env.JWT_SECRET || 'ricks-dj-secret-key'
+}
+
+function getJwtIssuer() {
+  return process.env.JWT_ISSUER || 'ricks-dj'
+}
+
+function getJwtAudience() {
+  return process.env.JWT_AUDIENCE || 'ricks-dj-api'
+}
+
+function getJwtExpiresIn() {
+  return process.env.JWT_EXPIRES_IN || '2h'
+}
 
 const LOGIN_WINDOW_MS = 2 * 60 * 1000
 const LOCKOUT_MS = 15 * 60 * 1000
 const MAX_LOGIN_ATTEMPTS = 5
 
 const failedLoginState = new Map()
+const revokedUsersBefore = new Map()
+
+export function revokeUserTokens(userId) {
+  if (!userId) return
+  // Subtract 0? Add 1 second resolution floor so tokens issued before revocation are invalidated.
+  revokedUsersBefore.set(String(userId), Math.floor(Date.now() / 1000) + 1)
+}
 
 export function issueAccessToken(user, scope = 'user', extraClaims = {}) {
   return jwt.sign(
@@ -20,11 +38,11 @@ export function issueAccessToken(user, scope = 'user', extraClaims = {}) {
       tokenType: 'access',
       ...extraClaims,
     },
-    JWT_SECRET,
+    getJwtSecret(),
     {
-      expiresIn: JWT_EXPIRES_IN,
-      issuer: JWT_ISSUER,
-      audience: JWT_AUDIENCE,
+      expiresIn: getJwtExpiresIn(),
+      issuer: getJwtIssuer(),
+      audience: getJwtAudience(),
     }
   )
 }
@@ -38,23 +56,41 @@ export function parseBearerToken(headerValue = '') {
 }
 
 export function verifyAccessToken(token) {
-  return jwt.verify(token, JWT_SECRET, {
-    issuer: JWT_ISSUER,
-    audience: JWT_AUDIENCE,
+  return jwt.verify(token, getJwtSecret(), {
+    issuer: getJwtIssuer(),
+    audience: getJwtAudience(),
   })
 }
 
-export function authenticateToken(req, res, next) {
+export async function authenticateToken(req, res, next) {
   let token = parseBearerToken(req.headers.authorization)
   if (!token && req.query.token) {
-    token = req.query.token
+    token = String(req.query.token)
   }
 
   if (token) {
     try {
       const decoded = verifyAccessToken(token)
+      const userId = decoded.sub || decoded.userId
+      const revokedUntilSec = revokedUsersBefore.get(String(userId))
+      if (revokedUntilSec && Number(decoded.iat || 0) < revokedUntilSec) {
+        return res.status(401).json({ error: 'Session revoked. Please sign in again.' })
+      }
+
+      const db = req.app?.locals?.db
+      if (db && userId) {
+        try {
+          const row = await db.prepare('SELECT account_status FROM users WHERE id = ?').get(userId)
+          if (row && row.account_status === 'suspended') {
+            return res.status(403).json({ error: 'Account suspended. Contact support.' })
+          }
+        } catch {
+          // Minimal test schemas may omit users or account_status column
+        }
+      }
+
       req.user = {
-        id: decoded.sub || decoded.userId,
+        id: userId,
         scope: decoded.scope || 'user',
         exp: decoded.exp,
         role: decoded.role || null,
@@ -62,18 +98,21 @@ export function authenticateToken(req, res, next) {
       }
       return next()
     } catch {
-      // fall through to bypass
+      return res.status(401).json({ error: 'Invalid or expired authentication token' })
     }
   }
 
-  // Bypass auth for development
-  req.user = {
-    id: 'dev-user-1',
-    scope: 'user',
-    role: 'admin',
-    permissions: [],
+  if (process.env.ALLOW_DEV_AUTH_BYPASS === 'true' && process.env.NODE_ENV !== 'production') {
+    req.user = {
+      id: 'dev-user-1',
+      scope: 'user',
+      role: 'admin',
+      permissions: [],
+    }
+    return next()
   }
-  return next()
+
+  return res.status(401).json({ error: 'Authentication required' })
 }
 
 export function isLoginLocked(identifier) {
@@ -120,9 +159,9 @@ export function clearLoginFailures(identifier) {
 
 export function getAuthConfig() {
   return {
-    issuer: JWT_ISSUER,
-    audience: JWT_AUDIENCE,
-    expiresIn: JWT_EXPIRES_IN,
+    issuer: getJwtIssuer(),
+    audience: getJwtAudience(),
+    expiresIn: getJwtExpiresIn(),
     lockout: {
       maxAttempts: MAX_LOGIN_ATTEMPTS,
       windowMs: LOGIN_WINDOW_MS,

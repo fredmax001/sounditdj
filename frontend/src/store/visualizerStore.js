@@ -2,6 +2,27 @@ import { create } from 'zustand'
 import axios from '../config/axios.js'
 import { AudioBandAnalyzer, SMOOTHING_PRESETS } from '../visualizer/analyzer.js'
 import { BACKGROUNDS, BRAND_PALETTES, EXPORT_PRESETS, VISUALIZER_COLLECTIONS } from '../visualizer/renderers.js'
+import { resolveTrackAudioUrl } from '../utils/audioUrl.js'
+
+const LOCAL_PRESETS_KEY = 'soundit_visualizer_presets'
+
+function readLocalPresets() {
+  try {
+    const raw = localStorage.getItem(LOCAL_PRESETS_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function writeLocalPresets(presets) {
+  try {
+    localStorage.setItem(LOCAL_PRESETS_KEY, JSON.stringify(presets))
+  } catch {
+    // ignore storage quota
+  }
+}
 
 function defaultTextLayers() {
   return [
@@ -60,6 +81,9 @@ const useVisualizerStore = create((set, get) => ({
   // Audio/runtime
   audioFile: null,
   audioUrl: null,
+  audioTitle: '',
+  sourceTrack: null,
+  isBlobUrl: false,
   isPlaying: false,
   analyzer,
   bands: { bass: 0, mid: 0, high: 0, overall: 0, kick: 0 },
@@ -147,17 +171,44 @@ const useVisualizerStore = create((set, get) => ({
 
   setAudioFile: (file) => {
     const previous = get().audioUrl
-    if (previous) URL.revokeObjectURL(previous)
+    if (previous && get().isBlobUrl) URL.revokeObjectURL(previous)
     const audioUrl = file ? URL.createObjectURL(file) : null
     const title = file?.name ? file.name.replace(/\.[^.]+$/, '') : ''
     set((state) => ({
       audioFile: file,
       audioUrl,
+      audioTitle: title,
+      sourceTrack: null,
+      isBlobUrl: Boolean(file),
       isPlaying: false,
       textLayers: state.textLayers.map((layer) =>
-        layer.id === 'title' && !layer.text ? { ...layer, text: title } : layer.id === 'title' && title ? { ...layer, text: layer.text || title } : layer,
+        layer.id === 'title' && title ? { ...layer, text: layer.text || title } : layer,
       ),
     }))
+  },
+
+  setAudioFromTrack: (track, token = null) => {
+    if (!track) return null
+    const url = resolveTrackAudioUrl(track, token)
+    if (!url) return null
+    const previous = get().audioUrl
+    if (previous && get().isBlobUrl) URL.revokeObjectURL(previous)
+    const title = track.title || track.filename?.replace(/\.[^.]+$/, '') || 'Untitled Track'
+    const subtitle = track.artist || 'Sound It DJ'
+    set((state) => ({
+      audioFile: null,
+      audioUrl: url,
+      audioTitle: title,
+      sourceTrack: track,
+      isBlobUrl: false,
+      isPlaying: false,
+      textLayers: state.textLayers.map((layer) => {
+        if (layer.id === 'title') return { ...layer, text: title }
+        if (layer.id === 'subtitle') return { ...layer, text: subtitle }
+        return layer
+      }),
+    }))
+    return url
   },
 
   initAudio: async (audioElement) => {
@@ -181,7 +232,10 @@ const useVisualizerStore = create((set, get) => ({
 
   exportVideo: async (options = {}) => {
     const state = get()
-    if (!state.audioFile) throw new Error('No audio file selected')
+    if (!state.audioFile && !state.audioUrl) throw new Error('No audio track or file selected')
+    if (!state.audioFile) {
+      throw new Error('Server MP4 rendering requires an uploaded file; use "Record Video" for library tracks or drop the audio file directly.')
+    }
     set({ isExporting: true, exportProgress: 0 })
     try {
       const exportPreset = EXPORT_PRESETS.find((item) => item.id === state.exportPresetId)
@@ -205,7 +259,11 @@ const useVisualizerStore = create((set, get) => ({
       const enabledLayers = state.textLayers.filter((layer) => layer.enabled && layer.text)
       if (enabledLayers.length) formData.append('textLayers', JSON.stringify(enabledLayers))
       if (state.backgroundImage) formData.append('background', state.backgroundImage)
-      if (state.logoImage) formData.append('logo', state.logoImage)
+      if (state.logoImage) {
+        formData.append('logo', state.logoImage)
+        formData.append('logoPosition', JSON.stringify(state.logoPosition))
+        formData.append('logoSize', String(state.logoSize))
+      }
 
       const response = await axios.post('/api/visualize', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
@@ -237,17 +295,77 @@ const useVisualizerStore = create((set, get) => ({
   },
 
   fetchPresets: async () => {
+    const local = readLocalPresets()
+    set({ presets: local })
     try {
       const response = await axios.get('/api/visualize/presets')
-      set({ presets: response.data.presets || [] })
-    } catch (error) {
-      console.error('Failed to fetch presets:', error)
+      const remote = response.data.presets || []
+      const merged = [...remote, ...local.filter((l) => !remote.some((r) => r.name === l.name))]
+      set({ presets: merged })
+    } catch {
+      // Offline / desktop uses local presets cleanly
     }
+  },
+
+  savePreset: async (name) => {
+    const state = get()
+    const cleanName = String(name || '').trim()
+    if (!cleanName) throw new Error('Preset name is required')
+    const settings = {
+      visualType: state.visualType,
+      paletteId: state.paletteId,
+      primaryColor: state.primaryColor,
+      secondaryColor: state.secondaryColor,
+      highlightColor: state.highlightColor,
+      backgroundStyle: state.backgroundStyle,
+      sensitivity: state.sensitivity,
+      smoothingPreset: state.smoothingPreset,
+      exportPresetId: state.exportPresetId,
+      exportQuality: state.exportQuality,
+    }
+    const localEntry = { id: `local-preset-${Date.now()}`, name: cleanName, settings, local: true }
+    const nextLocal = [localEntry, ...readLocalPresets().filter((p) => p.name !== cleanName)]
+    writeLocalPresets(nextLocal)
+    set((s) => ({ presets: [localEntry, ...s.presets.filter((p) => p.name !== cleanName)] }))
+
+    try {
+      const response = await axios.post('/api/visualize/presets', { name: cleanName, settings })
+      if (response.data?.preset) {
+        set((s) => ({ presets: [response.data.preset, ...s.presets.filter((p) => p.name !== cleanName)] }))
+      }
+    } catch {
+      // keep saved locally offline
+    }
+    return localEntry
+  },
+
+  applyPreset: (preset) => {
+    const s = preset?.settings
+    if (!s) return
+    if (s.smoothingPreset) analyzer.setSmoothingPreset(s.smoothingPreset)
+    set({
+      visualType: s.visualType || 'spectrum-pro',
+      paletteId: s.paletteId || 'soundit-gold',
+      primaryColor: s.primaryColor || BRAND_PALETTES[0].primary,
+      secondaryColor: s.secondaryColor || BRAND_PALETTES[0].secondary,
+      highlightColor: s.highlightColor || BRAND_PALETTES[0].highlight,
+      backgroundStyle: s.backgroundStyle || 'midnight',
+      sensitivity: Number(s.sensitivity) || 1,
+      smoothingPreset: s.smoothingPreset || 'medium',
+      exportPresetId: s.exportPresetId || 'youtube',
+      exportQuality: s.exportQuality || 'high',
+    })
+  },
+
+  deletePreset: (presetId) => {
+    const nextLocal = readLocalPresets().filter((p) => String(p.id) !== String(presetId))
+    writeLocalPresets(nextLocal)
+    set((s) => ({ presets: s.presets.filter((p) => String(p.id) !== String(presetId)) }))
   },
 
   reset: () => {
     const previous = get().audioUrl
-    if (previous) URL.revokeObjectURL(previous)
+    if (previous && get().isBlobUrl) URL.revokeObjectURL(previous)
     set({
       visualType: 'spectrum-pro',
       paletteId: 'soundit-gold',
@@ -267,6 +385,9 @@ const useVisualizerStore = create((set, get) => ({
       exportQuality: 'high',
       audioFile: null,
       audioUrl: null,
+      audioTitle: '',
+      sourceTrack: null,
+      isBlobUrl: false,
       isPlaying: false,
       isExporting: false,
       exportProgress: 0,

@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useMemo } from 'react'
 import { SearchCheck, Replace, AlertTriangle, CheckCircle2, Loader2 } from 'lucide-react'
 import useLibraryStore from '@store/libraryStore'
 
@@ -9,19 +9,29 @@ const FIELDS = [
   { value: 'genre', label: 'Genre' },
 ]
 
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 function FindReplace() {
   const { tracks, bulkReplace } = useLibraryStore()
   const [field, setField] = useState('title')
   const [search, setSearch] = useState('')
   const [replace, setReplace] = useState('')
+  const [caseSensitive, setCaseSensitive] = useState(false)
   const [selectedTrackIds, setSelectedTrackIds] = useState([])
   const [isReplacing, setIsReplacing] = useState(false)
   const [result, setResult] = useState(null)
 
-  const matchedTracks = tracks.filter(track => {
-    const value = track[field]?.toLowerCase() || ''
-    return search && value.includes(search.toLowerCase())
-  })
+  const matchedTracks = useMemo(() => {
+    if (!search) return []
+    const needle = caseSensitive ? search : search.toLowerCase()
+    return tracks.filter((track) => {
+      const raw = String(track[field] || '')
+      const value = caseSensitive ? raw : raw.toLowerCase()
+      return value.includes(needle)
+    })
+  }, [tracks, field, search, caseSensitive])
 
   const allSelected = selectedTrackIds.length === matchedTracks.length && matchedTracks.length > 0
 
@@ -29,13 +39,13 @@ function FindReplace() {
     if (allSelected) {
       setSelectedTrackIds([])
     } else {
-      setSelectedTrackIds(matchedTracks.map(t => t.id))
+      setSelectedTrackIds(matchedTracks.map((t) => t.id))
     }
   }
 
   const toggleTrack = (id) => {
     if (selectedTrackIds.includes(id)) {
-      setSelectedTrackIds(selectedTrackIds.filter(tid => tid !== id))
+      setSelectedTrackIds(selectedTrackIds.filter((tid) => tid !== id))
     } else {
       setSelectedTrackIds([...selectedTrackIds, id])
     }
@@ -48,7 +58,13 @@ function FindReplace() {
     }
     setIsReplacing(true)
     try {
-      const res = await bulkReplace(field, search, replace, selectedTrackIds.length > 0 ? selectedTrackIds : undefined)
+      const res = await bulkReplace(
+        field,
+        search,
+        replace,
+        selectedTrackIds.length > 0 ? selectedTrackIds : undefined,
+        caseSensitive
+      )
       setResult({ success: true, count: res.updatedCount })
     } catch (error) {
       setResult({ success: false, error: error.message })
@@ -56,11 +72,15 @@ function FindReplace() {
     setIsReplacing(false)
   }
 
-  const previewChanges = matchedTracks.map(track => {
-    const oldValue = track[field] || ''
-    const newValue = oldValue.replace(new RegExp(search, 'gi'), replace)
-    return { ...track, oldValue, newValue }
-  })
+  const previewChanges = useMemo(() => {
+    if (!search) return []
+    const matcher = new RegExp(escapeRegExp(search), caseSensitive ? 'g' : 'gi')
+    return matchedTracks.map((track) => {
+      const oldValue = String(track[field] || '')
+      const newValue = oldValue.replace(matcher, replace)
+      return { ...track, oldValue, newValue }
+    })
+  }, [matchedTracks, field, search, replace, caseSensitive])
 
   return (
     <div className="h-full p-6 overflow-auto">
@@ -83,7 +103,7 @@ function FindReplace() {
                 onChange={(e) => setField(e.target.value)}
                 className="w-full bg-background-primary border border-border text-[13px] text-text-primary rounded px-3 py-2 focus:outline-none focus:border-brand-accent/50"
               >
-                {FIELDS.map(f => (
+                {FIELDS.map((f) => (
                   <option key={f.value} value={f.value}>{f.label}</option>
                 ))}
               </select>
@@ -110,11 +130,22 @@ function FindReplace() {
             </div>
           </div>
 
-          <div className="flex items-center justify-between">
-            <span className="text-[12px] text-text-muted">
-              {matchedTracks.length} track{matchedTracks.length !== 1 ? 's' : ''} will be affected
-              {selectedTrackIds.length > 0 && ` (${selectedTrackIds.length} selected)`}
-            </span>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              <span className="text-[12px] text-text-muted">
+                {matchedTracks.length} track{matchedTracks.length !== 1 ? 's' : ''} will be affected
+                {selectedTrackIds.length > 0 && ` (${selectedTrackIds.length} selected)`}
+              </span>
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-text-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={caseSensitive}
+                  onChange={(e) => setCaseSensitive(e.target.checked)}
+                  className="rounded accent-brand-accent"
+                />
+                <span>Case sensitive</span>
+              </label>
+            </div>
             <button
               onClick={handleReplace}
               disabled={!search.trim() || isReplacing}
@@ -153,7 +184,7 @@ function FindReplace() {
               </button>
             </div>
             <div className="max-h-96 overflow-auto">
-              {previewChanges.map(track => {
+              {previewChanges.map((track) => {
                 const isSelected = selectedTrackIds.includes(track.id)
                 return (
                   <div

@@ -61,15 +61,129 @@ function getAudioContext() {
 }
 
 const waveformMemoryCache = new Map()
+const waveformHdMemoryCache = new Map()
+const MAX_HD_RAM_CACHE = 32
+const WAVEFORM_IDB_NAME = 'sounditdj_waveforms_v3'
+const WAVEFORM_IDB_STORE = 'hd_waveforms'
 
 export function getCachedWaveform(trackId) {
   return waveformMemoryCache.get(String(trackId)) || null
 }
 
+export function getTrackWaveformCacheKey(track) {
+  if (!track) return ''
+  return String(track.path || track.filePath || track.id || '')
+}
+
+function setHdRamCache(key, bundle) {
+  if (!key || !bundle) return
+  if (waveformHdMemoryCache.has(key)) waveformHdMemoryCache.delete(key)
+  waveformHdMemoryCache.set(key, bundle)
+  if (waveformHdMemoryCache.size > MAX_HD_RAM_CACHE) {
+    const oldest = waveformHdMemoryCache.keys().next().value
+    if (oldest !== undefined) waveformHdMemoryCache.delete(oldest)
+  }
+}
+
+export function getCachedHdWaveform(track) {
+  const key = getTrackWaveformCacheKey(track)
+  if (key && waveformHdMemoryCache.has(key)) return waveformHdMemoryCache.get(key)
+  if (track?.id && waveformHdMemoryCache.has(String(track.id))) return waveformHdMemoryCache.get(String(track.id))
+  return null
+}
+
+export function clearWaveformHdCache() {
+  waveformMemoryCache.clear()
+  waveformHdMemoryCache.clear()
+  if (typeof indexedDB !== 'undefined') {
+    try {
+      indexedDB.deleteDatabase(WAVEFORM_IDB_NAME)
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function openWaveformDb() {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null)
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(WAVEFORM_IDB_NAME, 1)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains(WAVEFORM_IDB_STORE)) {
+          db.createObjectStore(WAVEFORM_IDB_STORE)
+        }
+      }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => resolve(null)
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+async function readHdWaveformFromIdb(key) {
+  if (!key) return null
+  const db = await openWaveformDb()
+  if (!db) return null
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(WAVEFORM_IDB_STORE, 'readonly')
+      const store = tx.objectStore(WAVEFORM_IDB_STORE)
+      const req = store.get(key)
+      req.onsuccess = () => resolve(req.result || null)
+      req.onerror = () => resolve(null)
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+async function writeHdWaveformToIdb(key, bundle) {
+  if (!key || !bundle) return
+  const db = await openWaveformDb()
+  if (!db) return
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(WAVEFORM_IDB_STORE, 'readwrite')
+      tx.objectStore(WAVEFORM_IDB_STORE).put(bundle, key)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+    } catch {
+      resolve()
+    }
+  })
+}
+
 /**
- * Fetch and decode an audio file URL into an AudioBuffer via Web Audio API.
+ * Fetch and decode an audio file URL into an AudioBuffer-compatible object.
+ * Inside Electron, decodes natively in main process via `decodeAudioLocal`
+ * (avoiding Chromium 120 / Electron 28 macOS Sequoia `decodeAudioData` renderer crash).
  */
-export async function decodeAudioFromUrl(url) {
+export async function decodeAudioFromUrl(url, track = null) {
+  if (window.electronAPI?.isElectron && window.electronAPI?.decodeAudioLocal) {
+    const localPath = track?.path || track?.filePath || null
+    const canLocalDecode = Boolean(localPath) || String(url || '').startsWith('soundit-media://')
+    if (!canLocalDecode) {
+      throw new Error('Waveform decoding is only available for local audio files in desktop mode')
+    }
+    const decoded = await window.electronAPI.decodeAudioLocal({ path: localPath, url })
+    if (!decoded?.ok || !decoded?.pcm) {
+      throw new Error(decoded?.error || 'Could not decode local audio waveform')
+    }
+    const pcm = decoded.pcm instanceof Float32Array ? decoded.pcm : new Float32Array(decoded.pcm)
+    const sampleRate = Number(decoded.sampleRate) || 22050
+    const duration = Number(decoded.duration) || (pcm.length / sampleRate)
+    return {
+      sampleRate,
+      duration,
+      numberOfChannels: 1,
+      length: pcm.length,
+      getChannelData: () => pcm,
+    }
+  }
+
   const response = await fetch(url)
   if (!response.ok) {
     throw new Error(`Could not read audio stream (HTTP ${response.status})`)
@@ -95,68 +209,186 @@ function toMono(audioBuffer) {
 }
 
 /**
- * Extract real 3-band (low / mid / high) multi-resolution waveform peaks (0..100).
+ * Downsample a high-resolution TypedArray tier cleanly using peak-preserving pooling
+ * so transient spikes (kicks/snares) stay visible when zooming out.
  */
-export function extractMultiBandPeaks(audioBuffer, numBins = 360) {
+function downsampleHdTier(src, targetCount) {
+  const srcCount = src.count || src.pos?.length || 0
+  if (srcCount <= targetCount) return src
+  const out = {
+    count: targetCount,
+    pos: new Uint8Array(targetCount),
+    neg: new Uint8Array(targetCount),
+    rms: new Uint8Array(targetCount),
+    bass: new Uint8Array(targetCount),
+    mid: new Uint8Array(targetCount),
+    high: new Uint8Array(targetCount),
+  }
+  for (let i = 0; i < targetCount; i += 1) {
+    const start = Math.floor((i * srcCount) / targetCount)
+    const end = Math.max(start + 1, Math.floor(((i + 1) * srcCount) / targetCount))
+    let maxP = 0
+    let maxN = 0
+    let maxRms = 0
+    let wBass = 0
+    let wMid = 0
+    let wHigh = 0
+    let wSum = 0
+    for (let k = start; k < end; k += 1) {
+      const p = src.pos[k]
+      const n = src.neg[k]
+      const r = src.rms[k]
+      if (p > maxP) maxP = p
+      if (n > maxN) maxN = n
+      if (r > maxRms) maxRms = r
+      const weight = Math.max(1, Math.max(p, n))
+      wBass += src.bass[k] * weight
+      wMid += src.mid[k] * weight
+      wHigh += src.high[k] * weight
+      wSum += weight
+    }
+    out.pos[i] = maxP
+    out.neg[i] = maxN
+    out.rms[i] = maxRms
+    out.bass[i] = wSum ? Math.round(wBass / wSum) : 34
+    out.mid[i] = wSum ? Math.round(wMid / wSum) : 34
+    out.high[i] = wSum ? Math.round(wHigh / wSum) : 32
+  }
+  return out
+}
+
+/**
+ * Extract true multi-resolution asymmetric waveforms from real decoded audio:
+ * - `detail`: ~120 Hz TypedArray tier (up to 32,768 bins) separating +peak, -peak, RMS body & 3 bands
+ * - `medium`: 3,600-bin peak-pooled tier for smooth medium zoom without shimmer
+ * - `overview`: compact 1,200-bin array for instant library overview & lightweight persistence
+ */
+export function extractMultiResolutionWaveform(audioBuffer) {
   const mono = toMono(audioBuffer)
-  const sr = audioBuffer.sampleRate
+  const sr = audioBuffer.sampleRate || 22050
   const totalSamples = mono.length
-  const step = Math.max(1, Math.floor(totalSamples / numBins))
+  const duration = Number(audioBuffer.duration) || (totalSamples / sr) || 1
 
-  // Simple 1-pole low-pass (250 Hz) and high-pass (2500 Hz) splitters
+  const detailBins = Math.min(65536, Math.max(4096, Math.round(duration * 350)))
+  const rawPos = new Float32Array(detailBins)
+  const rawNeg = new Float32Array(detailBins)
+  const rawRms = new Float32Array(detailBins)
+  const rawLow = new Float32Array(detailBins)
+  const rawMid = new Float32Array(detailBins)
+  const rawHigh = new Float32Array(detailBins)
+
+  // 1-pole crossovers: 20–250 Hz (Bass), 250–4000 Hz (Mid), 4–20 kHz (High).
+  // Filter every PCM frame, even when a long track's display tier is coarser than
+  // the audio sample rate. Skipping frames here changes the effective cutoffs.
+  const lp20Alpha = 1 - Math.exp((-2 * Math.PI * 20) / sr)
   const lpAlpha = 1 - Math.exp((-2 * Math.PI * 250) / sr)
-  const hpAlpha = 1 - Math.exp((-2 * Math.PI * 2500) / sr)
-
-  const bins = []
-  let globalMax = 0.001
+  const hpAlpha = 1 - Math.exp((-2 * Math.PI * 4000) / sr)
+  let sub = 0
   let lp = 0
   let mp = 0
+  let globalPeak = 0.001
 
-  for (let b = 0; b < numBins; b += 1) {
-    const start = b * step
-    const end = Math.min(totalSamples, start + step)
-    // Sample stride keeps extraction < 15ms even for 10-minute WAVs
-    const stride = Math.max(1, Math.floor((end - start) / 256))
-    let peak = 0
+  for (let b = 0; b < detailBins; b += 1) {
+    const start = Math.floor((b * totalSamples) / detailBins)
+    const end = Math.max(start + 1, Math.min(totalSamples, Math.floor(((b + 1) * totalSamples) / detailBins)))
+    let maxP = 0
+    let maxN = 0
+    let sqSum = 0
     let lowSum = 0
     let midSum = 0
     let highSum = 0
     let count = 0
 
-    for (let i = start; i < end; i += stride) {
+    for (let i = start; i < end; i += 1) {
       const s = mono[i]
+      sub += lp20Alpha * (s - sub)
       lp += lpAlpha * (s - lp)
       mp += hpAlpha * (s - mp)
-      const low = Math.abs(lp)
-      const mid = Math.abs(mp - lp)
-      const high = Math.abs(s - mp)
-      const mag = Math.abs(s)
-      if (mag > peak) peak = mag
-      lowSum += low
-      midSum += mid
-      highSum += high
+
+      if (s > maxP) maxP = s
+      if (-s > maxN) maxN = -s
+      sqSum += s * s
+      const low = lp - sub
+      const mid = mp - lp
+      const high = s - mp
+      lowSum += low * low
+      midSum += mid * mid
+      highSum += high * high
       count += 1
     }
 
-    if (peak > globalMax) globalMax = peak
-    bins.push({
-      peak,
-      low: count ? lowSum / count : 0,
-      mid: count ? midSum / count : 0,
-      high: count ? highSum / count : 0,
-    })
+    if (maxP > globalPeak) globalPeak = maxP
+    if (maxN > globalPeak) globalPeak = maxN
+    rawPos[b] = maxP
+    rawNeg[b] = maxN
+    rawRms[b] = count ? Math.sqrt(sqSum / count) : 0
+    rawLow[b] = count ? Math.sqrt(lowSum / count) : 0
+    rawMid[b] = count ? Math.sqrt(midSum / count) : 0
+    rawHigh[b] = count ? Math.sqrt(highSum / count) : 0
   }
 
-  return bins.map((bin) => {
-    const normHeight = Math.min(100, Math.max(4, Math.round((bin.peak / globalMax) * 98)))
-    const energyTotal = bin.low + bin.mid + bin.high + 1e-6
-    return {
-      height: normHeight,
-      bass: Math.round((bin.low / energyTotal) * 100),
-      mid: Math.round((bin.mid / energyTotal) * 100),
-      high: Math.round((bin.high / energyTotal) * 100),
-    }
-  })
+  const detail = {
+    count: detailBins,
+    pos: new Uint8Array(detailBins),
+    neg: new Uint8Array(detailBins),
+    rms: new Uint8Array(detailBins),
+    bass: new Uint8Array(detailBins),
+    mid: new Uint8Array(detailBins),
+    high: new Uint8Array(detailBins),
+  }
+
+  for (let b = 0; b < detailBins; b += 1) {
+    const pNorm = Math.min(1, rawPos[b] / globalPeak)
+    const nNorm = Math.min(1, rawNeg[b] / globalPeak)
+    const rNorm = Math.min(1, rawRms[b] / globalPeak)
+    // Ultra-subtle gamma preserves soft-vs-loud contrast while keeping delicate hi-hat tails legible
+    detail.pos[b] = Math.min(255, Math.round(Math.pow(pNorm, 0.92) * 255))
+    detail.neg[b] = Math.min(255, Math.round(Math.pow(nNorm, 0.92) * 255))
+    detail.rms[b] = Math.min(255, Math.round(Math.pow(rNorm, 0.88) * 255))
+
+    const energyTotal = rawLow[b] + rawMid[b] + rawHigh[b] + 1e-6
+    detail.bass[b] = Math.min(100, Math.round((rawLow[b] / energyTotal) * 100))
+    detail.mid[b] = Math.min(100, Math.round((rawMid[b] / energyTotal) * 100))
+    detail.high[b] = Math.min(100, Math.round((rawHigh[b] / energyTotal) * 100))
+  }
+
+  const medium = downsampleHdTier(detail, Math.min(detailBins, 6000))
+  const ovTier = downsampleHdTier(detail, 1200)
+  const overview = Array.from({ length: ovTier.count }, (_, i) => ({
+    height: Math.max(3, Math.round((Math.max(ovTier.pos[i], ovTier.neg[i]) / 255) * 98)),
+    pos: Math.round((ovTier.pos[i] / 255) * 100),
+    neg: Math.round((ovTier.neg[i] / 255) * 100),
+    rms: Math.round((ovTier.rms[i] / 255) * 100),
+    bass: ovTier.bass[i],
+    mid: ovTier.mid[i],
+    high: ovTier.high[i],
+  }))
+
+  return {
+    version: 2,
+    duration,
+    overview,
+    medium,
+    detail,
+  }
+}
+
+/**
+ * Extract real 3-band (low / mid / high) asymmetric waveform peaks (0..100).
+ */
+export function extractMultiBandPeaks(audioBuffer, numBins = 1200) {
+  const mr = extractMultiResolutionWaveform(audioBuffer)
+  if (numBins === 1200) return mr.overview
+  const tier = downsampleHdTier(mr.detail, numBins)
+  return Array.from({ length: tier.count }, (_, i) => ({
+    height: Math.max(3, Math.round((Math.max(tier.pos[i], tier.neg[i]) / 255) * 98)),
+    pos: Math.round((tier.pos[i] / 255) * 100),
+    neg: Math.round((tier.neg[i] / 255) * 100),
+    rms: Math.round((tier.rms[i] / 255) * 100),
+    bass: tier.bass[i],
+    mid: tier.mid[i],
+    high: tier.high[i],
+  }))
 }
 
 /**
@@ -281,8 +513,9 @@ export function detectAccurateBpm(audioBuffer) {
   }
 
   let bpm = fineBpm
-  while (bpm < 72) bpm *= 2
-  while (bpm > 158) bpm /= 2
+  // Fold sub-70 half-tempo up, and only halve >168 if not a genuine 160-185 DnB/Jungle tempo
+  while (bpm < 68) bpm *= 2
+  if (bpm > 168) bpm /= 2
   bpm = Math.round(bpm * 10) / 10
 
   // Estimate downbeat anchor phase
@@ -431,7 +664,75 @@ export function detectAccurateKey(audioBuffer) {
 }
 
 /**
- * Full DSP analysis for any track: real BPM, real Camelot Key, real Beatgrid, real Duration, real 3-band Waveform!
+ * Compute RMS loudness (dBFS), dynamic energy level (1..10), and intro/outro silence boundaries.
+ */
+export function computeAudioDynamics(audioBuffer) {
+  const mono = toMono(audioBuffer)
+  const sr = audioBuffer.sampleRate
+  const duration = audioBuffer.duration
+  const totalSamples = mono.length
+  if (!totalSamples || !sr) {
+    return { loudness: -60, energy: 5, intro_end: 0, outro_start: 0, silence_ranges: [] }
+  }
+
+  const step = Math.max(1, Math.floor(totalSamples / 65536))
+  let sqSum = 0
+  let count = 0
+  for (let i = 0; i < totalSamples; i += step) {
+    const s = mono[i]
+    sqSum += s * s
+    count += 1
+  }
+  const globalRms = count > 0 ? Math.sqrt(sqSum / count) : 0
+  const loudness = globalRms > 1e-6 ? Number((20 * Math.log10(globalRms)).toFixed(2)) : -60
+  const energy = Math.min(10, Math.max(1, Math.round(((loudness + 32) / 24) * 9) + 1))
+
+  // Detect leading/trailing silence (< -46 dBFS) in 100ms windows
+  const winSamples = Math.max(1, Math.floor(sr * 0.1))
+  const winCount = Math.floor(totalSamples / winSamples)
+  const thresh = Math.pow(10, -46 / 20)
+  let introEnd = 0
+  for (let w = 0; w < winCount; w += 1) {
+    const start = w * winSamples
+    const stride = Math.max(1, Math.floor(winSamples / 64))
+    let sSq = 0
+    let c = 0
+    for (let i = start; i < start + winSamples; i += stride) {
+      const s = mono[i]
+      sSq += s * s
+      c += 1
+    }
+    if (Math.sqrt(sSq / Math.max(1, c)) >= thresh) {
+      introEnd = Number((w * 0.1).toFixed(2))
+      break
+    }
+  }
+  let outroStart = Number(duration.toFixed(2))
+  for (let w = winCount - 1; w >= 0; w -= 1) {
+    const start = w * winSamples
+    const stride = Math.max(1, Math.floor(winSamples / 64))
+    let sSq = 0
+    let c = 0
+    for (let i = start; i < start + winSamples; i += stride) {
+      const s = mono[i]
+      sSq += s * s
+      c += 1
+    }
+    if (Math.sqrt(sSq / Math.max(1, c)) >= thresh) {
+      outroStart = Number(((w + 1) * 0.1).toFixed(2))
+      break
+    }
+  }
+
+  const silenceRanges = []
+  if (introEnd > 0.5) silenceRanges.push({ start: 0, end: introEnd, kind: 'intro-silence' })
+  if (outroStart < duration - 0.5) silenceRanges.push({ start: outroStart, end: Number(duration.toFixed(2)), kind: 'outro-silence' })
+
+  return { loudness, energy, intro_end: introEnd, outro_start: outroStart, silence_ranges: silenceRanges }
+}
+
+/**
+ * Full DSP analysis for any track: real BPM, real Camelot Key, real Beatgrid, loudness/energy, silence, real Duration, real 3-band Waveform!
  */
 export async function analyzeTrackAudio(track, token = null) {
   const url = resolveTrackAudioUrl(track, token)
@@ -439,13 +740,20 @@ export async function analyzeTrackAudio(track, token = null) {
     throw new Error('No playable local or cloud audio file found for this track.')
   }
 
-  const audioBuffer = await decodeAudioFromUrl(url)
-  const peaks = extractMultiBandPeaks(audioBuffer, 360)
+  const audioBuffer = await decodeAudioFromUrl(url, track)
+  const multiRes = extractMultiResolutionWaveform(audioBuffer)
   const { bpm, anchor } = detectAccurateBpm(audioBuffer)
   const keyResult = detectAccurateKey(audioBuffer)
+  const dynamics = computeAudioDynamics(audioBuffer)
 
+  const hdKey = getTrackWaveformCacheKey(track)
+  if (hdKey) {
+    setHdRamCache(hdKey, multiRes)
+    writeHdWaveformToIdb(hdKey, multiRes).catch(() => {})
+  }
   if (track?.id) {
-    waveformMemoryCache.set(String(track.id), peaks)
+    waveformMemoryCache.set(String(track.id), multiRes.overview)
+    setHdRamCache(String(track.id), multiRes)
   }
 
   return {
@@ -455,28 +763,66 @@ export async function analyzeTrackAudio(track, token = null) {
     musicalKey: keyResult.musical || '',
     keyConfidence: keyResult.confidence || 0,
     beatgrid: bpm ? { bpm, anchor } : track.beatgrid || null,
-    waveform_data: peaks,
+    waveform_data: multiRes.overview,
+    loudness: dynamics.loudness,
+    energy: dynamics.energy,
+    intro_end: dynamics.intro_end,
+    outro_start: dynamics.outro_start,
+    silence_ranges: dynamics.silence_ranges,
     analyzed_at: new Date().toISOString(),
   }
 }
 
 /**
- * Fast waveform-only decoder for instant InteractiveWaveform rendering when clicking a track!
+ * Load multi-resolution waveform (overview + medium + 120Hz HD TypedArrays) with RAM + IndexedDB caching.
+ * Reuses existing data cleanly so tracks are never decoded repeatedly across launches.
+ */
+export async function loadTrackMultiResolutionWaveform(track, token = null) {
+  if (!track) return null
+  const hdKey = getTrackWaveformCacheKey(track)
+
+  // 1. Check in-memory HD cache
+  const ramHit = getCachedHdWaveform(track)
+  if (ramHit?.detail?.pos?.length) {
+    return ramHit
+  }
+
+  // 2. Check persistent IndexedDB HD cache
+  if (hdKey) {
+    const idbHit = await readHdWaveformFromIdb(hdKey)
+    if (idbHit?.detail?.pos?.length) {
+      setHdRamCache(hdKey, idbHit)
+      if (track?.id) setHdRamCache(String(track.id), idbHit)
+      return idbHit
+    }
+  }
+
+  // 3. Decode real audio once & persist HD multi-resolution tiers
+  const url = resolveTrackAudioUrl(track, token)
+  if (!url) {
+    return Array.isArray(track.waveform_data) && track.waveform_data.length > 40
+      ? { version: 1, overview: track.waveform_data, duration: Number(track.duration) || 0 }
+      : null
+  }
+
+  const audioBuffer = await decodeAudioFromUrl(url, track)
+  const multiRes = extractMultiResolutionWaveform(audioBuffer)
+  if (hdKey) {
+    setHdRamCache(hdKey, multiRes)
+    writeHdWaveformToIdb(hdKey, multiRes).catch(() => {})
+  }
+  if (track?.id) {
+    waveformMemoryCache.set(String(track.id), multiRes.overview)
+    setHdRamCache(String(track.id), multiRes)
+  }
+  return multiRes
+}
+
+/**
+ * Backwards-compatible wrapper returning overview/peaks array or `{ peaks, duration }`.
  */
 export async function loadTrackWaveformPeaks(track, token = null) {
-  if (!track) return null
-  const cacheKey = String(track.id || track.path)
-  if (waveformMemoryCache.has(cacheKey)) {
-    return waveformMemoryCache.get(cacheKey)
-  }
-  if (Array.isArray(track.waveform_data) && track.waveform_data.length > 40) {
-    waveformMemoryCache.set(cacheKey, track.waveform_data)
-    return track.waveform_data
-  }
-  const url = resolveTrackAudioUrl(track, token)
-  if (!url) return null
-  const audioBuffer = await decodeAudioFromUrl(url)
-  const peaks = extractMultiBandPeaks(audioBuffer, 360)
-  waveformMemoryCache.set(cacheKey, peaks)
-  return { peaks, duration: audioBuffer.duration }
+  const mr = await loadTrackMultiResolutionWaveform(track, token)
+  if (!mr) return null
+  return { peaks: mr.overview, duration: mr.duration, multiRes: mr }
 }

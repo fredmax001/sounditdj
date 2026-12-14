@@ -8,55 +8,55 @@ export default {
   theme: {
     extend: {
       colors: {
-        // Sound It DJ Official Brand Palette
+        // Sound It DJ Studio Obsidian & Cream-Gold Palette
         brand: {
-          primary: '#00101D',
-          secondary: '#051626',
-          tertiary: '#95CDFB',
-          accent: '#FAE1AF',
-          'accent-hover': '#FCEAC6',
-          'accent-dim': 'rgba(250, 225, 175, 0.15)',
-          sky: '#95CDFB',
-          'sky-dim': 'rgba(149, 205, 251, 0.15)',
+          primary: '#0A1018',
+          secondary: '#111924',
+          tertiary: '#38BDF8',
+          accent: '#E6C78A',
+          'accent-hover': '#F0D7A5',
+          'accent-dim': 'rgba(230, 199, 138, 0.14)',
+          sky: '#38BDF8',
+          'sky-dim': 'rgba(56, 189, 248, 0.14)',
         },
         // Background Colors
         background: {
-          primary: '#00101D',
-          secondary: '#051626',
-          tertiary: '#0a223a',
-          card: '#0a223a',
-          elevated: '#0f2c4a',
+          primary: '#0A1018',
+          secondary: '#111924',
+          tertiary: '#16202E',
+          card: '#111924',
+          elevated: '#1B2738',
         },
         // Text Colors
         text: {
-          primary: '#e8e8e8',
-          secondary: '#8a9bb3',
-          muted: '#4a5d7a',
-          disabled: '#3a4d6a',
+          primary: '#F1F5F9',
+          secondary: '#94A3B8',
+          muted: '#7A8DA8',
+          disabled: '#475569',
         },
         // Border Colors
         border: {
-          DEFAULT: '#1a3a5c',
-          light: '#244a73',
+          DEFAULT: '#1E293B',
+          light: '#334155',
         },
         // Semantic Colors
         success: '#22C55E',
         warning: '#F59E0B',
         error: '#EF4444',
-        info: '#0080FF',
-        // Legacy Brand Color Aliases (Mapped to Official Champagne Gold & Sky Blue)
-        'create-red': '#FAE1AF',
-        'create-red-light': '#FCEAC6',
-        'create-red-dark': '#E2C88F',
-        'create-red-dim': 'rgba(250, 225, 175, 0.15)',
-        'accent-secondary': '#95CDFB',
-        'accent-orange': '#FAE1AF',
-        'accent-primary': '#FAE1AF',
+        info: '#38BDF8',
+        // Legacy Brand Color Aliases
+        'create-red': '#E6C78A',
+        'create-red-light': '#F0D7A5',
+        'create-red-dark': '#C9A86A',
+        'create-red-dim': 'rgba(230, 199, 138, 0.14)',
+        'accent-secondary': '#38BDF8',
+        'accent-orange': '#E6C78A',
+        'accent-primary': '#E6C78A',
       },
       fontFamily: {
-        sans: ['-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'Helvetica Neue', 'Arial', 'sans-serif'],
-        display: ['-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'Helvetica Neue', 'Arial', 'sans-serif'],
-        mono: ['SF Mono', 'Monaco', 'Inconsolata', 'Roboto Mono', 'Consolas', 'monospace'],
+        sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'SF Pro Text', 'Segoe UI', 'Roboto', 'sans-serif'],
+        display: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'SF Pro Display', 'Segoe UI', 'Roboto', 'sans-serif'],
+        mono: ['JetBrains Mono', 'SF Mono', 'Fira Code', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace'],
       },
       spacing: {
         'sidebar': '16rem',

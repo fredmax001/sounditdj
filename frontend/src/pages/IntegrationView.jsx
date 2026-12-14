@@ -1,14 +1,6 @@
 import React from 'react'
-import Integration from './Integration'
+import IntegrationsScreen from '../ui/screens/IntegrationsScreen'
 
-function IntegrationView({ activeSubItem }) {
-  // The existing Integration page has tabs for SoundCloud, Boomplay, Audiomack, Shazam
-  // We pass the activeSubItem to sync the active tab with sidebar navigation
-  return (
-    <div className="h-full overflow-auto">
-      <Integration initialTab={activeSubItem} />
-    </div>
-  )
+export default function IntegrationView({ activeSubItem }) {
+  return <IntegrationsScreen initialTab={activeSubItem} />
 }
-
-export default IntegrationView

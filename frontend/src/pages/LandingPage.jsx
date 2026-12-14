@@ -1,11 +1,14 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import {
   Download, Monitor, Smartphone, Activity, Cloud, Music, ChevronRight,
-  Library, BarChart3, Wrench, Image, Repeat, Search, HelpCircle,
-  Mail, MessageSquare, Award, Target, Globe, ArrowRight
+  Library, BarChart3, Wrench, Image, Repeat, Search, HelpCircle, Globe,
+  Mail, MessageSquare, Award, Target, ArrowRight, LogIn, UserPlus, User,
+  Check, Clock, Crown, ShieldCheck
 } from 'lucide-react'
+import useAuthStore from '@store/authStore'
+import { trackAppDownload } from '../utils/telemetry'
 
 const containerVariants = {
   hidden: { opacity: 0 },
@@ -36,7 +39,7 @@ const features = [
 ]
 
 const faqs = [
-  { q: 'Is Sound It DJ free?', a: 'Sound It DJ offers free and premium plans. Pricing details will be announced on the official website.' },
+  { q: 'Is Sound It DJ free?', a: 'Local library playback, waveforms, cues, and playlist browsing are free. Every new website account gets a 14-day free trial of Pro, after which Pro is $7.90/month or $79.00/year (10 months price for 12 months) to unlock Export, Audio Converter, and all DJ Tools.' },
   { q: 'Does Sound It DJ work on Windows?', a: 'Yes. Sound It DJ supports Windows 10 and Windows 11.' },
   { q: 'Does Sound It DJ work on macOS?', a: 'Yes. Sound It DJ supports both Intel-based Macs and Apple Silicon Macs.' },
   { q: 'Can I import playlists from Rekordbox?', a: 'Yes. Sound It DJ supports importing playlists and collections from supported DJ software.' },
@@ -69,6 +72,18 @@ const Heartbeat = () => (
 
 export default function LandingPage() {
   const [openFaq, setOpenFaq] = useState(null)
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const { isCloudConnected, user } = useAuthStore()
+  const location = useLocation()
+
+  useEffect(() => {
+    if (location.pathname === '/pricing' || location.hash === '#pricing') {
+      const el = document.getElementById('pricing')
+      if (el) {
+        setTimeout(() => el.scrollIntoView({ behavior: 'smooth' }), 60)
+      }
+    }
+  }, [location.pathname, location.hash])
 
   return (
     <div className="min-h-screen bg-background-primary text-text-primary overflow-x-hidden font-sans">
@@ -78,17 +93,61 @@ export default function LandingPage() {
           <Link to="/" className="flex items-center gap-3">
             <img src="./logo.png?v=2" alt="Sound It DJ Logo" className="h-10 w-auto object-contain" />
           </Link>
-          <div className="hidden md:flex items-center gap-6 text-sm font-medium">
+          <div className="hidden md:flex items-center gap-5 text-sm font-normal">
             <a href="#features" className="text-text-secondary hover:text-text-primary transition-colors">Features</a>
             <a href="#about" className="text-text-secondary hover:text-text-primary transition-colors">About</a>
+            <a href="#pricing" className="text-text-secondary hover:text-text-primary transition-colors">Pricing</a>
             <a href="#faq" className="text-text-secondary hover:text-text-primary transition-colors">FAQ</a>
             <Link to="/guides" className="text-text-secondary hover:text-text-primary transition-colors">Guides</Link>
             <Link to="/contact" className="text-text-secondary hover:text-text-primary transition-colors">Contact</Link>
-            <a href="#download" className="px-4 py-2 bg-brand-accent text-brand-primary rounded-lg font-bold text-xs hover:opacity-90 transition-opacity">
+            <Link to="/download" className="px-3.5 py-2 rounded-lg border border-border text-xs font-bold text-text-primary hover:border-brand-accent transition-colors">
               Download
-            </a>
+            </Link>
+            {isCloudConnected ? (
+              <Link to="/dashboard" className="px-4 py-2 bg-brand-accent text-brand-primary rounded-lg font-bold text-xs flex items-center gap-1.5 hover:opacity-90">
+                <User className="w-3.5 h-3.5" />
+                <span>{user?.name || 'My Account'}</span>
+              </Link>
+            ) : (
+              <>
+                <Link to="/login" className="text-xs font-bold text-text-primary hover:text-brand-accent flex items-center gap-1 transition-colors">
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Sign In</span>
+                </Link>
+                <Link to="/signup" className="px-4 py-2 bg-brand-accent text-brand-primary rounded-lg font-bold text-xs flex items-center gap-1.5 hover:opacity-90 transition-opacity">
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>Sign Up</span>
+                </Link>
+              </>
+            )}
           </div>
+          <button
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className="md:hidden px-3 py-2 rounded-lg border border-border text-xs font-semibold text-text-primary"
+            aria-label="Toggle navigation menu"
+          >
+            {mobileMenuOpen ? 'Close' : 'Menu'}
+          </button>
         </div>
+        {mobileMenuOpen && (
+          <div className="md:hidden px-6 pb-4 pt-2 border-t border-border bg-background-primary flex flex-col gap-3 text-sm font-medium">
+            <a href="#features" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Features</a>
+            <a href="#about" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">About</a>
+            <a href="#pricing" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Pricing</a>
+            <a href="#faq" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">FAQ</a>
+            <Link to="/guides" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Guides</Link>
+            <Link to="/contact" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Contact</Link>
+            <Link to="/download" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Download Builds</Link>
+            {isCloudConnected ? (
+              <Link to="/dashboard" onClick={() => setMobileMenuOpen(false)} className="px-4 py-2 bg-brand-accent text-brand-primary rounded-lg font-bold text-xs text-center">My Account</Link>
+            ) : (
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <Link to="/login" onClick={() => setMobileMenuOpen(false)} className="px-4 py-2 border border-border rounded-lg font-bold text-xs text-center">Sign In</Link>
+                <Link to="/signup" onClick={() => setMobileMenuOpen(false)} className="px-4 py-2 bg-brand-accent text-brand-primary rounded-lg font-bold text-xs text-center">Sign Up</Link>
+              </div>
+            )}
+          </div>
+        )}
       </nav>
 
       {/* Hero Section */}
@@ -114,10 +173,10 @@ export default function LandingPage() {
           </motion.p>
 
           <motion.div variants={itemVariants} className="flex flex-col sm:flex-row items-center justify-center gap-4">
-            <a href="#download" className="px-8 py-4 bg-brand-accent text-brand-primary rounded-xl font-bold text-sm hover:opacity-90 transition-opacity flex items-center gap-2">
+            <Link to="/download" className="px-8 py-4 bg-brand-accent text-brand-primary rounded-xl font-bold text-sm hover:opacity-90 transition-opacity flex items-center gap-2">
               <Download className="w-5 h-5" />
               Get Sound It DJ
-            </a>
+            </Link>
             <a href="#features" className="px-8 py-4 bg-background-secondary text-text-primary border border-border rounded-xl font-bold text-sm hover:bg-background-tertiary transition-colors flex items-center gap-2">
               Explore Features
             </a>
@@ -128,13 +187,18 @@ export default function LandingPage() {
           initial={{ opacity: 0, y: 100 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 1, delay: 0.5, ease: 'easeOut' }}
-          className="relative z-10 mt-20 w-full max-w-5xl aspect-video bg-background-secondary border border-border rounded-2xl shadow-2xl overflow-hidden flex items-center justify-center"
+          className="relative z-10 mt-16 w-full max-w-5xl space-y-6"
         >
-          <img src="/app_screenshot.png" className="w-full h-full object-cover" alt="Sound It DJ App Interface" />
-          <div className="absolute top-0 w-full h-10 border-b border-border bg-background-tertiary/50 backdrop-blur-sm flex items-center px-4 gap-2">
-            <div className="w-3 h-3 rounded-full bg-red-500/50" />
-            <div className="w-3 h-3 rounded-full bg-yellow-500/50" />
-            <div className="w-3 h-3 rounded-full bg-green-500/50" />
+          <div className="w-full aspect-video bg-background-secondary border border-border rounded-2xl shadow-2xl overflow-hidden flex items-center justify-center relative">
+            <img src="./app_screenshot.png?v=3" className="w-full h-full object-cover object-top" alt="Sound It DJ Library & HD Waveform Workspace" />
+          </div>
+          <div className="grid md:grid-cols-2 gap-5">
+            <div className="aspect-video bg-background-secondary border border-border rounded-xl overflow-hidden shadow-xl">
+              <img src="./screenshot-export.png?v=3" className="w-full h-full object-cover object-top" alt="Sound It DJ USB Export Workspace" />
+            </div>
+            <div className="aspect-video bg-background-secondary border border-border rounded-xl overflow-hidden shadow-xl">
+              <img src="./screenshot-visualizer.png?v=3" className="w-full h-full object-cover object-top" alt="Sound It DJ Creative Visualizer Studio" />
+            </div>
           </div>
         </motion.div>
       </section>
@@ -144,7 +208,7 @@ export default function LandingPage() {
         <div className="max-w-7xl mx-auto">
           <div className="text-center mb-16">
             <h2 className="text-3xl md:text-4xl font-bold tracking-tight mb-4">
-              Everything you need, <span className="text-brand-accent">nothing you don't.</span>
+              Everything you need, <span className="text-brand-accent">nothing you don&apos;t.</span>
             </h2>
             <p className="text-text-secondary max-w-xl mx-auto">
               Sound It DJ centralizes your workflow, providing the most powerful utility suite directly on your desktop.
@@ -205,7 +269,7 @@ export default function LandingPage() {
               </div>
               <h3 className="text-xl font-semibold mb-3">Our Mission</h3>
               <p className="text-text-secondary text-sm leading-relaxed">
-                Whether you're preparing for a club set, organizing thousands of tracks, building playlists, or generating tracklists for recorded mixes, Sound It DJ provides the tools needed to streamline your workflow.
+                Whether you&apos;re preparing for a club set, organizing thousands of tracks, building playlists, or generating tracklists for recorded mixes, Sound It DJ provides the tools needed to streamline your workflow.
               </p>
             </motion.div>
 
@@ -250,11 +314,90 @@ export default function LandingPage() {
             </div>
             <div className="mt-8 p-6 bg-background-primary rounded-xl border border-border text-center">
               <blockquote className="text-lg italic text-text-primary leading-relaxed">
-                "Technology should help DJs spend less time managing music and more time playing it."
+                &ldquo;Technology should help DJs spend less time managing music and more time playing it.&rdquo;
               </blockquote>
               <p className="mt-3 text-brand-accent font-semibold">— Fred Max</p>
             </div>
           </motion.div>
+        </div>
+      </section>
+
+      {/* Pricing Section */}
+      <section id="pricing" className="py-24 px-6 border-t border-border bg-background-primary">
+        <div className="max-w-5xl mx-auto">
+          <div className="text-center mb-12">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-brand-accent/10 border border-brand-accent/25 text-brand-accent text-xs font-semibold uppercase tracking-wider mb-5">
+              <Crown className="w-3.5 h-3.5" />
+              Pro Membership
+            </div>
+            <h2 className="text-3xl md:text-4xl font-bold tracking-tight mb-3">
+              Simple DJ Pricing. <span className="text-brand-accent">14 Days Free.</span>
+            </h2>
+            <p className="text-text-secondary max-w-2xl mx-auto text-sm">
+              Every new website account includes a full 14-day free trial. Subscribe securely with PayPal on sounditdj.cloud to unlock Export, Audio Format Converter, and all Pro Tools in the desktop app.
+            </p>
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-6 max-w-4xl mx-auto">
+            <div className="bg-background-secondary border border-border rounded-2xl p-7 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-lg font-bold">Monthly Pro</h3>
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-semibold">
+                    <Clock className="w-3 h-3" /> 14 Days Free
+                  </span>
+                </div>
+                <div className="flex items-baseline gap-1.5 mb-2">
+                  <span className="text-4xl font-extrabold text-text-primary">$7.90</span>
+                  <span className="text-sm text-text-secondary">/ month</span>
+                </div>
+                <p className="text-xs text-text-secondary mb-6">Flexible monthly access. Cancel anytime via PayPal.</p>
+                <ul className="space-y-2.5 text-xs text-text-secondary mb-7">
+                  <li className="flex items-center gap-2"><Check className="w-4 h-4 text-brand-accent shrink-0" /> Full USB & Software Export (Rekordbox, Engine, Serato, Traktor, VDJ)</li>
+                  <li className="flex items-center gap-2"><Check className="w-4 h-4 text-brand-accent shrink-0" /> Unlimited Batch Audio Format Conversion (AIFF, WAV, MP3, FLAC)</li>
+                  <li className="flex items-center gap-2"><Check className="w-4 h-4 text-brand-accent shrink-0" /> All Tools: Smart Relinker, Duplicate Merger, Tag Cleaner, Mix Analyzer</li>
+                  <li className="flex items-center gap-2"><Check className="w-4 h-4 text-brand-accent shrink-0" /> Cloud Sync & Library Backup Snapshots</li>
+                </ul>
+              </div>
+              <Link
+                to={isCloudConnected ? '/dashboard#billing' : '/signup'}
+                className="w-full py-3 rounded-xl border border-brand-accent text-brand-accent hover:bg-brand-accent hover:text-brand-primary font-bold text-xs text-center transition-colors"
+              >
+                {isCloudConnected ? 'Subscribe Monthly with PayPal' : 'Start 14-Day Free Trial'}
+              </Link>
+            </div>
+
+            <div className="bg-background-secondary border-2 border-brand-accent rounded-2xl p-7 flex flex-col justify-between relative shadow-2xl">
+              <span className="absolute -top-3 right-6 px-3 py-1 rounded-full bg-brand-accent text-brand-primary text-[11px] font-extrabold uppercase tracking-wider">
+                Best Value • 10 Months = 1 Year
+              </span>
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-lg font-bold text-brand-accent">Yearly Pro</h3>
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-semibold">
+                    2 Months Free
+                  </span>
+                </div>
+                <div className="flex items-baseline gap-1.5 mb-2">
+                  <span className="text-4xl font-extrabold text-text-primary">$79.00</span>
+                  <span className="text-sm text-text-secondary">/ year ($7.90 × 10)</span>
+                </div>
+                <p className="text-xs text-text-secondary mb-6">Pay for 10 months and get a full year of uninterrupted gig prep.</p>
+                <ul className="space-y-2.5 text-xs text-text-secondary mb-7">
+                  <li className="flex items-center gap-2"><Check className="w-4 h-4 text-brand-accent shrink-0" /> Everything in Monthly Pro ($7.90/mo × 10)</li>
+                  <li className="flex items-center gap-2"><Check className="w-4 h-4 text-brand-accent shrink-0" /> Priority Cloud Sync & Multi-Device Desktop Access</li>
+                  <li className="flex items-center gap-2"><Check className="w-4 h-4 text-brand-accent shrink-0" /> Visualizer Studio & Mix Tracklist Identifier</li>
+                  <li className="flex items-center gap-2"><ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" /> Secure Server-Verified PayPal Billing</li>
+                </ul>
+              </div>
+              <Link
+                to={isCloudConnected ? '/dashboard#billing' : '/signup'}
+                className="w-full py-3 rounded-xl bg-brand-accent text-brand-primary font-bold text-xs text-center hover:opacity-90 transition-opacity"
+              >
+                {isCloudConnected ? 'Subscribe Yearly with PayPal' : 'Start 14-Day Free Trial'}
+              </Link>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -360,35 +503,44 @@ export default function LandingPage() {
       </section>
 
       {/* Download Section */}
-      <section id="download" className="py-24 px-6 bg-background-secondary border-t border-border">
+      <section id="download" className="scroll-mt-24 py-24 px-6 bg-background-secondary border-t border-border">
         <div className="max-w-4xl mx-auto text-center">
           <h2 className="text-3xl font-bold tracking-tight mb-4">Get Started Today</h2>
           <p className="text-text-secondary mb-12">Experience the full power of Sound It DJ by downloading the native desktop application.</p>
 
           <div className="grid sm:grid-cols-2 gap-6 mb-12">
             <a
-              href="/downloads/Sound It DJ 1.0.0.exe"
+              href="/downloads/Sound It DJ 1.1.0.exe"
+              onClick={() => trackAppDownload({ platform: 'windows', filename: 'Sound It DJ 1.1.0.exe', sourcePage: '/' })}
               className="group p-6 bg-background-primary border border-border rounded-2xl hover:border-brand-accent transition-colors text-left flex items-start gap-4"
             >
               <Monitor className="w-10 h-10 text-brand-accent shrink-0" />
               <div>
-                <h3 className="font-semibold text-lg mb-1 group-hover:text-brand-accent transition-colors">Windows Desktop</h3>
+                <h3 className="font-semibold text-lg mb-1 group-hover:text-brand-accent transition-colors">Windows Desktop <span className="text-xs font-light text-brand-sky">v1.1.0</span></h3>
                 <p className="text-sm text-text-secondary mb-3">Windows 10/11 (.exe)</p>
                 <span className="text-brand-accent text-sm font-medium flex items-center gap-1">Download <ChevronRight className="w-4 h-4" /></span>
               </div>
             </a>
 
-            <div className="p-6 bg-background-primary border border-border rounded-2xl text-left flex items-start gap-4">
+              <div className="p-6 bg-background-primary border border-border rounded-2xl text-left flex items-start gap-4">
               <Monitor className="w-10 h-10 text-brand-accent shrink-0" />
               <div className="flex-1">
-                <h3 className="font-semibold text-lg mb-1">macOS Desktop</h3>
-                <p className="text-sm text-text-secondary mb-4">Requires macOS 10.15+</p>
+                <h3 className="font-bold text-lg mb-1">macOS Desktop <span className="text-xs font-light text-brand-sky">v1.1.0</span></h3>
+                <p className="text-sm font-light text-text-secondary mb-4">macOS 10.15+ (Apple Silicon &amp; Intel)</p>
                 <div className="flex flex-col gap-2">
-                  <a href="/downloads/Sound It DJ-1.0.0-arm64.dmg" className="w-full text-center py-2 bg-background-secondary border border-border hover:border-brand-accent hover:text-brand-accent rounded-lg text-xs font-medium transition-colors">
-                    Download for Apple Silicon
+                  <a
+                    href="/downloads/Sound It DJ-1.1.0-arm64.dmg"
+                    onClick={() => trackAppDownload({ platform: 'mac-arm64', filename: 'Sound It DJ-1.1.0-arm64.dmg', sourcePage: '/' })}
+                    className="w-full text-center py-2.5 bg-brand-accent text-brand-primary rounded-lg text-xs font-bold hover:opacity-90 transition-opacity"
+                  >
+                    Download Apple Silicon (.dmg)
                   </a>
-                  <a href="/downloads/Sound It DJ-1.0.0.dmg" className="w-full text-center py-2 bg-background-secondary border border-border hover:border-brand-accent hover:text-brand-accent rounded-lg text-xs font-medium transition-colors">
-                    Download for Intel Mac
+                  <a
+                    href="/downloads/Sound It DJ-1.1.0.dmg"
+                    onClick={() => trackAppDownload({ platform: 'mac-x64', filename: 'Sound It DJ-1.1.0.dmg', sourcePage: '/' })}
+                    className="w-full text-center py-2.5 bg-background-secondary border border-border hover:border-brand-accent hover:text-brand-accent rounded-lg text-xs font-semibold transition-colors"
+                  >
+                    Download Intel Mac (.dmg)
                   </a>
                 </div>
               </div>
@@ -418,7 +570,7 @@ export default function LandingPage() {
               <h4 className="font-semibold mb-4 text-sm">Product</h4>
               <div className="space-y-2 text-sm text-text-secondary">
                 <a href="#features" className="block hover:text-brand-accent transition-colors">Features</a>
-                <a href="#download" className="block hover:text-brand-accent transition-colors">Download</a>
+                <Link to="/download" className="block hover:text-brand-accent transition-colors">Download</Link>
                 <Link to="/guides" className="block hover:text-brand-accent transition-colors">Guides</Link>
               </div>
             </div>
@@ -433,8 +585,8 @@ export default function LandingPage() {
             <div>
               <h4 className="font-semibold mb-4 text-sm">Support</h4>
               <div className="space-y-2 text-sm text-text-secondary">
+                <a href="mailto:contact@sounditdj.cloud" className="block hover:text-brand-accent transition-colors">contact@sounditdj.cloud</a>
                 <a href="mailto:support@sounditdj.com" className="block hover:text-brand-accent transition-colors">support@sounditdj.com</a>
-                <a href="mailto:sounditmusic232@gmail.com" className="block hover:text-brand-accent transition-colors">sounditmusic232@gmail.com</a>
               </div>
             </div>
           </div>

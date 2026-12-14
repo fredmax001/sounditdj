@@ -41,6 +41,9 @@ api.interceptors.request.use(
     if (token) {
       config.headers.Authorization = `Bearer ${token}`
     }
+    if (typeof window !== 'undefined' && window.electronAPI?.isElectron) {
+      config.headers['x-soundit-client'] = 'electron-desktop'
+    }
     return config
   },
   (error) => Promise.reject(error)

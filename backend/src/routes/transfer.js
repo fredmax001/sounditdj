@@ -47,13 +47,15 @@ import {
 import { generateRekordboxXml } from '../library/formats/rekordboxXml.js'
 import { generateVirtualDjXml } from '../library/formats/virtualdj.js'
 import { generateSeratoCrate } from '../library/formats/serato.js'
+import { requireActiveSubscription } from '../lib/entitlements.js'
 
 const router = express.Router()
 
 const activeJobs = new Map()
 
 function userExportsDir(req) {
-  return path.join(req.app.locals.runtime.tempDir, 'migration-exports')
+  const safeUserId = String(req.user?.id || 'anonymous').replace(/[^a-zA-Z0-9_-]/g, '_')
+  return path.join(req.app.locals.runtime.tempDir, 'migration-exports', safeUserId)
 }
 
 /**
@@ -326,7 +328,7 @@ router.post('/devices/import-local', async (req, res) => {
       return res.status(400).json({ error: 'filePaths array is required' })
     }
 
-    const uploadsDir = path.join(process.cwd(), 'backend', 'uploads')
+    const uploadsDir = req.app.locals.runtime?.uploadsDir || path.join(process.cwd(), 'uploads')
     const tracksDir = path.join(uploadsDir, 'tracks')
     const artworkDir = path.join(uploadsDir, 'artwork')
     await fs.ensureDir(tracksDir)
@@ -502,6 +504,7 @@ router.post('/import', async (req, res) => {
     })
     activeJobs.set(jobId, {
       id: jobId,
+      userId: req.user.id,
       kind: 'import',
       source: req.body.path,
       target: 'sounditdj',
@@ -528,6 +531,7 @@ router.post('/import', async (req, res) => {
       await setJobState(db, jobId, { status: 'running', stage: 'saving', progress: 60, stats: summary })
       activeJobs.set(jobId, {
         id: jobId,
+        userId: req.user.id,
         kind: 'import',
         status: 'running',
         stage: 'saving',
@@ -557,6 +561,7 @@ router.post('/import', async (req, res) => {
       })
       activeJobs.set(jobId, {
         id: jobId,
+        userId: req.user.id,
         kind: 'import',
         status: 'completed',
         stage: 'done',
@@ -572,6 +577,7 @@ router.post('/import', async (req, res) => {
       })
       activeJobs.set(jobId, {
         id: jobId,
+        userId: req.user.id,
         kind: 'import',
         status: 'error',
         stage: 'error',
@@ -602,7 +608,7 @@ async function prepareExport(req) {
   return { db, library, mountPoint, isDeviceTarget, target }
 }
 
-router.post('/export/preview', async (req, res) => {
+router.post('/export/preview', requireActiveSubscription, async (req, res) => {
   try {
     const { library, mountPoint, isDeviceTarget, target } = await prepareExport(req)
     if (isDeviceTarget) {
@@ -638,7 +644,7 @@ router.post('/export/preview', async (req, res) => {
   }
 })
 
-router.post('/export', async (req, res) => {
+router.post('/export', requireActiveSubscription, async (req, res) => {
   const db = requireDb(req)
   let jobId
   let prepared
@@ -654,6 +660,7 @@ router.post('/export', async (req, res) => {
     })
     activeJobs.set(jobId, {
       id: jobId,
+      userId: req.user.id,
       kind: 'export',
       source: 'sounditdj',
       target,
@@ -727,6 +734,7 @@ router.post('/export', async (req, res) => {
         })
         activeJobs.set(jobId, {
           id: jobId,
+          userId: req.user.id,
           kind: 'export',
           status: 'completed',
           stage: 'done',
@@ -752,7 +760,7 @@ router.post('/export', async (req, res) => {
               : event.phase === 'database'
                 ? 92
                 : current.progress || 0
-          activeJobs.set(jobId, { ...current, id: jobId, kind: 'export', status: 'running', stage: event.phase, progress })
+          activeJobs.set(jobId, { ...current, id: jobId, userId: req.user.id, kind: 'export', status: 'running', stage: event.phase, progress })
         },
       })
       await setJobState(db, jobId, {
@@ -765,6 +773,7 @@ router.post('/export', async (req, res) => {
       })
       activeJobs.set(jobId, {
         id: jobId,
+        userId: req.user.id,
         kind: 'export',
         status: report.ok ? 'completed' : 'error',
         stage: 'done',
@@ -774,7 +783,7 @@ router.post('/export', async (req, res) => {
       await logMigration(db, jobId, req.user.id, report.ok ? 'info' : 'error', 'Export finished', report.counts)
     } catch (error) {
       await setJobState(db, jobId, { status: 'error', stage: 'error', error: error.message })
-      activeJobs.set(jobId, { id: jobId, kind: 'export', status: 'error', stage: 'error', error: error.message })
+      activeJobs.set(jobId, { id: jobId, userId: req.user.id, kind: 'export', status: 'error', stage: 'error', error: error.message })
       await logMigration(db, jobId, req.user.id, 'error', `Export failed: ${error.message}`)
     }
   }
@@ -785,7 +794,7 @@ router.post('/export', async (req, res) => {
 // File conversion (rekordbox XML, VirtualDJ, M3U, CSV, JSON, Serato crates)
 // ---------------------------------------------------------------------------
 
-router.post('/convert', async (req, res) => {
+router.post('/convert', requireActiveSubscription, async (req, res) => {
   try {
     const sourcePath = req.body.path
     if (!sourcePath) return res.status(400).json({ error: 'A source path is required.' })
@@ -835,6 +844,9 @@ router.post('/convert', async (req, res) => {
 
     res.json({
       outputPath,
+      downloadPath: fs.statSync(outputPath).isFile()
+        ? `/api/transfer/export/download?file=${encodeURIComponent(path.relative(userExportsDir(req), outputPath))}`
+        : null,
       target,
       summary: summarizeLibrary(library),
       compatibility: TARGET_PROFILES[target]
@@ -844,6 +856,28 @@ router.post('/convert', async (req, res) => {
     })
   } catch (error) {
     res.status(400).json({ error: error.message })
+  }
+})
+
+router.get('/export/download', requireActiveSubscription, async (req, res) => {
+  try {
+    const rawRel = String(req.query.file || '').trim()
+    if (!rawRel) return res.status(400).json({ error: 'file query parameter is required' })
+    const baseDir = path.resolve(userExportsDir(req))
+    const targetPath = path.resolve(baseDir, rawRel)
+    if (targetPath !== baseDir && !targetPath.startsWith(`${baseDir}${path.sep}`)) {
+      return res.status(403).json({ error: 'Invalid export file path' })
+    }
+    if (!(await fs.pathExists(targetPath))) {
+      return res.status(404).json({ error: 'Exported file not found' })
+    }
+    const stat = await fs.stat(targetPath)
+    if (!stat.isFile()) {
+      return res.status(400).json({ error: 'Requested export path is not a file' })
+    }
+    return res.download(targetPath, path.basename(targetPath))
+  } catch (error) {
+    return res.status(500).json({ error: error.message })
   }
 })
 
@@ -870,7 +904,11 @@ function generateM3u(library) {
 }
 
 function generateCsv(library) {
-  const escape = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`
+  const escape = (value) => {
+    const raw = String(value ?? '')
+    const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+    return `"${safe.replace(/"/g, '""')}"`
+  }
   const header = 'Title,Artist,Album,Genre,BPM,Key,Duration,Rating,Color,Comment,Path,Cues,Loops,Beatgrid'
   const rows = library.tracks.map((track) => [
     track.title, track.artist, track.album, track.genre, track.bpm, track.key,
@@ -900,7 +938,12 @@ router.get('/jobs', async (req, res) => {
 router.get('/jobs/:jobId', async (req, res) => {
   try {
     const active = activeJobs.get(req.params.jobId)
-    if (active) return res.json(active)
+    if (active) {
+      if (!active.userId || String(active.userId) !== String(req.user.id)) {
+        return res.status(404).json({ error: 'Job not found' })
+      }
+      return res.json(active)
+    }
     const db = requireDb(req)
     const row = await db.prepare(
       'SELECT * FROM migration_jobs WHERE id = ? AND user_id = ?',

@@ -14,6 +14,7 @@ import fs from 'fs-extra'
 import { promises as fsp } from 'fs'
 import { analysisPathForMediaPath, buildAnlzDat, buildAnlzExt, parseAnlz, validateAnlz } from './anlz.js'
 import { buildPdb, parsePdb, preparePdb, validatePdb, TABLE_TYPES } from './pdb.js'
+import { parseRekordboxPdbLibrary } from '../formats/index.js'
 import { formatBytes } from '../devices.js'
 
 export const CDJ_AUDIO_EXTENSIONS = Object.freeze([
@@ -143,6 +144,7 @@ export async function planUsbExport(library, mountPoint, options = {}) {
       id: track.id || track.sourceId || track.path || null,
       title: track.title || null,
       artist: track.artist || null,
+      duration: Number(track.duration) || null,
       sourcePath: track.path || null,
       destination: null,
       mediaPath: null,
@@ -237,7 +239,11 @@ export async function planUsbExport(library, mountPoint, options = {}) {
     }
     usedPaths.set(mediaPath.toLowerCase(), entry.id)
 
-    const analysisPath = profile.writesAnlz ? analysisPathForMediaPath(mediaPath) : null
+    const useDotPioneer =
+      !(await fs.pathExists(path.join(mountPoint, 'PIONEER', 'rekordbox', 'export.pdb'))) &&
+      (await fs.pathExists(path.join(mountPoint, '.PIONEER', 'rekordbox', 'export.pdb')))
+    const analysisPrefix = useDotPioneer ? '/.PIONEER/USBANLZ' : '/PIONEER/USBANLZ'
+    const analysisPath = profile.writesAnlz ? analysisPathForMediaPath(mediaPath, analysisPrefix) : null
 
     entry.destination = path.join(mountPoint, mediaPath.split('/').join(path.sep))
     entry.mediaPath = mediaPath
@@ -253,19 +259,26 @@ export async function planUsbExport(library, mountPoint, options = {}) {
 
   const ready = planned.filter((entry) => entry.status === 'ready')
 
-  // Compare against tracks already on the device, when a PDB is present.
-  const existingPdbPath = path.join(mountPoint, 'PIONEER', 'rekordbox', 'export.pdb')
+  // Compare against tracks already on the device, when a PDB is present (PIONEER or .PIONEER).
+  const stdPdb = path.join(mountPoint, 'PIONEER', 'rekordbox', 'export.pdb')
+  const dotPdb = path.join(mountPoint, '.PIONEER', 'rekordbox', 'export.pdb')
+  const existingPdbPath = (await fs.pathExists(stdPdb)) ? stdPdb : (await fs.pathExists(dotPdb)) ? dotPdb : stdPdb
   if (profile.writesPdb && (await fs.pathExists(existingPdbPath))) {
     try {
       const existing = parsePdb(await fs.readFile(existingPdbPath))
-      const existingKeys = new Set(
-        (existing.rows[TABLE_TYPES.TRACKS] || []).map((track) =>
-          duplicateKey({ artist: track.artist, title: track.title, duration: track.duration }),
-        ),
+      const artistById = new Map(
+        (existing.rows[TABLE_TYPES.ARTISTS] || []).map((row) => [row.id, row.name]),
       )
+      const existingKeys = new Set()
+      for (const track of existing.rows[TABLE_TYPES.TRACKS] || []) {
+        const artistName = track.artist || artistById.get(track.artistId) || ''
+        existingKeys.add(duplicateKey({ artist: artistName, title: track.title, duration: track.duration }))
+        existingKeys.add(duplicateKey({ artist: artistName, title: track.title, duration: '' }))
+      }
       for (const entry of ready) {
-        const key = duplicateKey({ artist: entry.artist, title: entry.title })
-        if (existingKeys.has(key)) {
+        const keyWithDuration = duplicateKey({ artist: entry.artist, title: entry.title, duration: entry.duration })
+        const keyNoDuration = duplicateKey({ artist: entry.artist, title: entry.title, duration: '' })
+        if (existingKeys.has(keyWithDuration) || existingKeys.has(keyNoDuration)) {
           const duplicate = { id: entry.id, title: entry.title, artist: entry.artist }
           duplicates.push(duplicate)
           if (options.duplicatePolicy === 'skip') {
@@ -336,6 +349,7 @@ async function copyFileWithProgress(source, destination, entry, options = {}) {
   const destHandle = await fsp.open(temp, 'w')
   const buffer = Buffer.allocUnsafe(1024 * 1024)
   let copied = 0
+  let moved = false
   try {
     while (true) {
       if (options.signal?.aborted) throw Object.assign(new Error('Export cancelled'), { cancelled: true })
@@ -354,8 +368,17 @@ async function copyFileWithProgress(source, destination, entry, options = {}) {
   } finally {
     await sourceHandle.close().catch(() => {})
     await destHandle.close().catch(() => {})
+    if (!moved) {
+      // keep temp only until move below succeeds; if error/abort happened inside loop, clean it up
+    }
   }
-  await fs.move(temp, destination, { overwrite: true })
+  try {
+    await fs.move(temp, destination, { overwrite: true })
+    moved = true
+  } catch (err) {
+    await fs.remove(temp).catch(() => {})
+    throw err
+  }
   return copied
 }
 
@@ -531,28 +554,96 @@ export async function exportLibraryToUsb(library, mountPoint, options = {}) {
           }
         }
       }
+
+      // Detect active Pioneer directory (preserve .PIONEER if the drive already uses it, else PIONEER)
+      const standardPdbPath = path.join(mountPoint, 'PIONEER', 'rekordbox', 'export.pdb')
+      const dotPdbPath = path.join(mountPoint, '.PIONEER', 'rekordbox', 'export.pdb')
+      const existingPdbPath = (await fs.pathExists(standardPdbPath))
+        ? standardPdbPath
+        : (await fs.pathExists(dotPdbPath))
+        ? dotPdbPath
+        : null
+      const targetPdbPath = existingPdbPath || standardPdbPath
+      const pdbDirectory = path.dirname(targetPdbPath)
+
+      let combinedTracks = [...exportedTracks]
+      let combinedPlaylists = [...(library.playlists || [])]
+
+      // Non-destructively merge existing Rekordbox USB playlists & tracks if present
+      if (existingPdbPath && options.mergeExisting !== false) {
+        try {
+          const existingBuf = await fs.readFile(existingPdbPath)
+          const existingLib = parseRekordboxPdbLibrary(existingBuf, mountPoint)
+          const newMediaSet = new Set(
+            exportedTracks.map((t) => {
+              for (const k of [t.sourceId, t.path, t.id]) {
+                if (k != null && mediaPaths.has(String(k))) return mediaPaths.get(String(k)).toLowerCase()
+              }
+              return ''
+            }).filter(Boolean)
+          )
+
+          const preservedTracks = []
+          for (const et of existingLib.tracks || []) {
+            const usbPath = et.sourceMeta?.usbPath || ''
+            if (usbPath && newMediaSet.has(usbPath.toLowerCase())) continue
+            const eid = String(et.sourceId || et.id)
+            if (usbPath) mediaPaths.set(eid, usbPath)
+            if (et.sourceMeta?.analysisPath) analysisPaths.set(eid, et.sourceMeta.analysisPath)
+            preservedTracks.push(et)
+          }
+
+          const existingPlNames = new Set(
+            (existingLib.playlists || []).map((p) => `${p.parentId || 'root'}::${String(p.name || '').toLowerCase()}`)
+          )
+          const mergedPlaylists = [...(existingLib.playlists || [])]
+          for (const newPl of library.playlists || []) {
+            const key = `${newPl.parentId || 'root'}::${String(newPl.name || '').toLowerCase()}`
+            if (existingPlNames.has(key) && !newPl.isFolder) {
+              const target = mergedPlaylists.find(
+                (p) => !p.isFolder && `${p.parentId || 'root'}::${String(p.name || '').toLowerCase()}` === key
+              )
+              if (target) {
+                const seenRefs = new Set((target.trackIds || []).map(String))
+                for (const ref of newPl.trackIds || []) {
+                  if (!seenRefs.has(String(ref))) {
+                    seenRefs.add(String(ref))
+                    target.trackIds.push(ref)
+                  }
+                }
+                continue
+              }
+            }
+            mergedPlaylists.push(newPl)
+          }
+
+          combinedTracks = [...preservedTracks, ...exportedTracks]
+          combinedPlaylists = mergedPlaylists
+        } catch (mergeErr) {
+          report.warnings.push(`Could not merge existing USB database: ${mergeErr.message}`)
+        }
+      }
+
       const resolve = (map) => (track) => {
         for (const key of [track.sourceId, track.path, track.id]) {
           if (key != null && map.has(String(key))) return map.get(String(key))
         }
-        return `/Contents/${sanitizeSegment(track.filename || path.basename(track.path || ''), 'track')}`
+        return track.sourceMeta?.usbPath || `/Contents/${sanitizeSegment(track.filename || path.basename(track.path || ''), 'track')}`
       }
-      const subset = { ...library, tracks: exportedTracks }
+      const subset = { ...library, tracks: combinedTracks, playlists: combinedPlaylists }
       const prepared = preparePdb(subset, {
         mediaPathForTrack: resolve(mediaPaths),
         analysisPathForTrack: resolve(analysisPaths),
       })
       report.warnings.push(...prepared.warnings)
       const pdb = buildPdb(prepared).buffer
-      const pdbDirectory = path.join(mountPoint, 'PIONEER', 'rekordbox')
       await fs.ensureDir(pdbDirectory)
-      const pdbPath = path.join(pdbDirectory, 'export.pdb')
-      await fs.writeFile(pdbPath, pdb)
+      await fs.writeFile(targetPdbPath, pdb)
       const validation = validatePdb(pdb)
       const parsed = parsePdb(pdb)
       report.validation.pdb = {
         ...validation,
-        path: pdbPath,
+        path: targetPdbPath,
         bytes: pdb.length,
         parsedTracks: (parsed.rows[TABLE_TYPES.TRACKS] || []).length,
         parsedPlaylists: (parsed.rows[TABLE_TYPES.PLAYLIST_TREE] || []).length,
@@ -577,7 +668,51 @@ export async function exportLibraryToUsb(library, mountPoint, options = {}) {
         }
       }
     } else {
-      report.counts.tracks = ready.filter((entry) => entry.status === 'exported').length
+      const exportedEntries = ready.filter((entry) => entry.status === 'exported')
+      report.counts.tracks = exportedEntries.length
+      // Write generic-usb / audio-usb sidecars (M3U playlists + SoundItDJ_Library.csv)
+      const mediaPathByTrackId = new Map()
+      for (const entry of exportedEntries) {
+        const track = entry.track
+        if (!track) continue
+        for (const k of [track.sourceId, track.path, track.id]) {
+          if (k != null) mediaPathByTrackId.set(String(k), entry.mediaPath)
+        }
+      }
+      const sidecarDir = path.join(mountPoint, 'Playlists')
+      const playlists = Array.isArray(library?.playlists) ? library.playlists : []
+      if (playlists.length) {
+        await fs.ensureDir(sidecarDir)
+        let writtenPl = 0
+        for (const pl of playlists) {
+          if (pl.isFolder) continue
+          const refs = pl.trackIds || pl.sourceTrackRefs || []
+          const lines = ['#EXTM3U', `#PLAYLIST:${String(pl.name || 'Playlist').replace(/[\r\n]+/g, ' ')}`]
+          for (const ref of refs) {
+            const mp = mediaPathByTrackId.get(String(ref))
+            if (!mp) continue
+            const tr = exportedEntries.find((e) => e.mediaPath === mp)?.track
+            const dur = Number.isFinite(Number(tr?.duration)) ? Math.round(Number(tr.duration)) : -1
+            const label = [tr?.artist, tr?.title].filter(Boolean).join(' - ') || path.basename(mp)
+            lines.push(`#EXTINF:${dur},${label.replace(/[\r\n]+/g, ' ')}`)
+            lines.push(`..${mp}`)
+          }
+          const safeName = sanitizeSegment(pl.name || `Playlist_${writtenPl + 1}`, `Playlist_${writtenPl + 1}`)
+          await fs.writeFile(path.join(sidecarDir, `${safeName}.m3u8`), `${lines.join('\n')}\n`, 'utf8')
+          writtenPl += 1
+        }
+        report.counts.playlists = writtenPl
+      }
+      const csvRows = ['title,artist,album,genre,bpm,key,duration,usb_path']
+      const escCsv = (v) => {
+        const s = String(v ?? '')
+        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+      }
+      for (const entry of exportedEntries) {
+        const t = entry.track || {}
+        csvRows.push([t.title || '', t.artist || '', t.album || '', t.genre || '', t.bpm ?? '', t.key || '', t.duration ?? '', entry.mediaPath || ''].map(escCsv).join(','))
+      }
+      await fs.writeFile(path.join(mountPoint, 'SoundItDJ_Library.csv'), `${csvRows.join('\n')}\n`, 'utf8')
     }
 
     report.counts.skipped = plan.tracks.filter((entry) => entry.status === 'skipped').length

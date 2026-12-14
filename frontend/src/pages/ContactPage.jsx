@@ -60,7 +60,7 @@ export default function ContactPage() {
               Get in <span className="text-brand-accent">Touch</span>
             </h1>
             <p className="text-text-secondary max-w-xl mx-auto">
-              Have a question, feedback, or partnership inquiry? We'd love to hear from you.
+              Have a question, feedback, or partnership inquiry? We&apos;d love to hear from you.
             </p>
           </div>
 

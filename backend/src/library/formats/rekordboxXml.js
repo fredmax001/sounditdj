@@ -89,7 +89,10 @@ function xmlColor(node) {
   const green = toNumber(attr(node, 'Green'))
   const blue = toNumber(attr(node, 'Blue'))
   if (red !== null && green !== null && blue !== null) {
-    return rgbToHex(red * 255, green * 255, blue * 255)
+    const isUnitScale = red <= 1 && green <= 1 && blue <= 1
+    return isUnitScale
+      ? rgbToHex(red * 255, green * 255, blue * 255)
+      : rgbToHex(red, green, blue)
   }
   return null
 }
@@ -135,7 +138,7 @@ export function parseRekordboxXml(xmlContent) {
       key: attr(node, 'Tonality'),
       duration: parseDuration(attr(node, 'TotalTime')),
       path: locationToPath(location),
-      filename: folder ? path.basename(String(folder).replace(/\\/g, '/')) : null,
+      filename: folder ? path.basename(String(folder).replace(/\\/g, '/')) : (locationToPath(location) ? path.basename(String(locationToPath(location)).replace(/\\/g, '/')) : null),
       fileSize: toNumber(attr(node, 'Size')),
       bitrate: toNumber(attr(node, 'BitRate')),
       sampleRate: toNumber(attr(node, 'SampleRate')),
@@ -265,18 +268,18 @@ function xmlCueAttrs(cue) {
     `Num="${cue.kind === CUE_KINDS.MEMORY ? -1 : Math.max(0, (cue.slot || 1) - 1)}"`,
   ]
   if (color) {
-    const rgb = hexToUnitValues(color)
+    const rgb = hexToRgb255(color)
     attrs.push(`Red="${rgb.red}"`, `Green="${rgb.green}"`, `Blue="${rgb.blue}"`)
   }
   return attrs.join(' ')
 }
 
-function hexToUnitValues(hex) {
+function hexToRgb255(hex) {
   const clean = normalizeColor(hex) || '#000000'
   return {
-    red: parseInt(clean.slice(1, 3), 16) / 255,
-    green: parseInt(clean.slice(3, 5), 16) / 255,
-    blue: parseInt(clean.slice(5, 7), 16) / 255,
+    red: parseInt(clean.slice(1, 3), 16),
+    green: parseInt(clean.slice(3, 5), 16),
+    blue: parseInt(clean.slice(5, 7), 16),
   }
 }
 
@@ -290,7 +293,7 @@ function xmlLoopAttrs(loop) {
     `Num="${Math.max(0, (loop.slot || 1) - 1)}"`,
   ]
   if (color) {
-    const rgb = hexToUnitValues(color)
+    const rgb = hexToRgb255(color)
     attrs.push(`Red="${rgb.red}"`, `Green="${rgb.green}"`, `Blue="${rgb.blue}"`)
   }
   return attrs.join(' ')
@@ -315,7 +318,11 @@ export function generateRekordboxXml(library) {
   const tracks = library?.tracks || []
   const playlistById = new Map((library?.playlists || []).map((playlist) => [playlist.sourceId, playlist]))
   const trackKey = new Map()
-  tracks.forEach((track, index) => trackKey.set(track.sourceId || `track-${index}`, index + 1))
+  tracks.forEach((track, index) => {
+    const numericKey = index + 1
+    trackKey.set(track.sourceId || `track-${index}`, numericKey)
+    if (track.id != null) trackKey.set(track.id, numericKey)
+  })
 
   const usedKeys = new Set()
   for (const track of tracks) {
@@ -337,7 +344,7 @@ export function generateRekordboxXml(library) {
       `Album="${xmlAttr(track.album)}"`,
       `Genre="${xmlAttr(track.genre)}"`,
       `Comments="${xmlAttr(track.comment)}"`,
-      `TotalTime="${formatDuration(track.duration)}"`,
+      `TotalTime="${Math.round(Number(track.duration || 0))}"`,
     ]
     if (track.bpm) attrs.push(`Tempo="${Number(track.bpm).toFixed(2)}"`)
     if (track.key) attrs.push(`Tonality="${xmlAttr(track.key)}"`)
@@ -372,11 +379,11 @@ export function generateRekordboxXml(library) {
 
   xml += '  </COLLECTION>\n'
   xml += '  <PLAYLISTS>\n'
-  xml += '    <NODE Type="0" Name="ROOT" Count="1">\n'
 
   const roots = (library?.playlists || []).filter(
     (playlist) => !playlist.parentId || !playlistById.has(playlist.parentId),
   )
+  xml += `    <NODE Type="0" Name="ROOT" Count="${roots.length}">\n`
   // Folders are emitted only once, never duplicated for each child.
   for (const node of roots) {
     xml += serializePlaylistNode(node, library, playlistById, trackKey, 3)

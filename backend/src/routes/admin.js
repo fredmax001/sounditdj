@@ -1,28 +1,40 @@
 import crypto from 'crypto'
-import os from 'os'
-
 import bcrypt from 'bcryptjs'
 import express from 'express'
-import fs from 'fs-extra'
 import { v4 as uuidv4 } from 'uuid'
 
-import { issueAccessToken } from '../security/auth.js'
 import {
+  clearLoginFailures,
+  isLoginLocked,
+  issueAccessToken,
+  registerLoginFailure,
+} from '../security/auth.js'
+import {
+  ADMIN_ROLES,
   ADMIN_ROLE_LABELS,
   getAdminPermissions,
   requireAdminAuth,
   requireAdminPermission,
 } from '../security/admin.js'
-import { getLogPaths, logSecurityEvent } from '../security/logging.js'
-import { authRateLimiter, getRateLimitStatus } from '../security/rateLimit.js'
+import { getTrustedClientIp, logSecurityEvent } from '../security/logging.js'
+import { authRateLimiter } from '../security/rateLimit.js'
 import {
   ValidationError,
   assertEmail,
+  assertEnum,
   assertOptionalString,
   assertString,
   assertUUID,
   sendValidationError,
 } from '../security/validation.js'
+import {
+  buildDashboardData,
+  buildLibraryOverview,
+  buildStorageOverview,
+  formatBytes,
+} from '../lib/adminAnalytics.js'
+import { recordAdminAudit, sanitizeFileNameOnly, toCsv } from '../lib/adminAudit.js'
+import { isSmtpConfigured, sendVerificationEmail } from '../lib/mailer.js'
 
 const router = express.Router()
 
@@ -32,7 +44,7 @@ const DEVELOPMENT_TOTP_SECRET = '3132333435363738393031323334353637383930'
 
 const DEFAULT_SYSTEM_SETTINGS = {
   security: {
-    requireAdmin2fa: true,
+    requireAdmin2fa: false,
     ipMonitoring: true,
     sessionTimeoutMinutes: 30,
   },
@@ -53,29 +65,19 @@ const DEFAULT_SYSTEM_SETTINGS = {
   },
 }
 
-const API_GROUPS = [
-  { key: 'auth', prefix: '/api/auth', label: 'Authentication API' },
-  { key: 'library', prefix: '/api/library', label: 'Library API' },
-  { key: 'analysis', prefix: '/api/analyze', label: 'Analyzer API' },
-  { key: 'integration', prefix: '/api/integration', label: 'Integration API' },
-  { key: 'settings', prefix: '/api/settings', label: 'Settings API' },
-  { key: 'admin', prefix: '/api/admin', label: 'Admin API' },
+const VERIFIED_COMPATIBILITY_MATRIX = [
+  { platform: 'AlphaTheta / Pioneer Rekordbox', importSupported: true, exportSupported: true, targets: 'XML, DeviceSQL USB (export.pdb + ANLZ)', verified: true },
+  { platform: 'Serato DJ Pro / Lite', importSupported: true, exportSupported: true, targets: 'Crates & Subcrates Database V2', verified: true },
+  { platform: 'Engine DJ (Denon / Numark)', importSupported: true, exportSupported: true, targets: 'm.db / Performance Data SQLite', verified: true },
+  { platform: 'Native Instruments Traktor', importSupported: true, exportSupported: true, targets: 'collection.nml playlists & cue grids', verified: true },
+  { platform: 'VirtualDJ', importSupported: true, exportSupported: true, targets: 'database.xml & M3U playlists', verified: true },
+  { platform: 'Algoriddim djay Pro / iTunes / M3U', importSupported: true, exportSupported: true, targets: 'Library XML & standard M3U/M3U8', verified: true },
 ]
-
-function getClientIp(req) {
-  const forwardedFor = req.headers['x-forwarded-for']
-  if (forwardedFor) {
-    return String(forwardedFor).split(',')[0].trim()
-  }
-  return req.ip || req.socket?.remoteAddress || 'unknown'
-}
 
 function cleanupExpiredChallenges() {
   const now = Date.now()
-  for (const [challengeToken, challenge] of pendingAdminChallenges.entries()) {
-    if (challenge.expiresAt <= now) {
-      pendingAdminChallenges.delete(challengeToken)
-    }
+  for (const [k, v] of pendingAdminChallenges.entries()) {
+    if (v.expiresAt <= now) pendingAdminChallenges.delete(k)
   }
 }
 
@@ -84,20 +86,20 @@ function cloneDefaultSettings() {
 }
 
 function hotp(secretHex, counter) {
-  const normalizedSecret = String(secretHex || '').trim() || DEVELOPMENT_TOTP_SECRET
+  const rawSecret = String(secretHex || '').trim()
+  const normalizedSecret = rawSecret || (process.env.NODE_ENV === 'production' ? '' : DEVELOPMENT_TOTP_SECRET)
+  if (!normalizedSecret) return ''
   const key = Buffer.from(normalizedSecret, 'hex')
   const counterBuffer = Buffer.alloc(8)
   counterBuffer.writeBigUInt64BE(BigInt(counter))
-
   const digest = crypto.createHmac('sha1', key).update(counterBuffer).digest()
   const offset = digest[digest.length - 1] & 0x0f
   const binaryCode = (
-    ((digest[offset] & 0x7f) << 24)
-    | ((digest[offset + 1] & 0xff) << 16)
-    | ((digest[offset + 2] & 0xff) << 8)
-    | (digest[offset + 3] & 0xff)
+    ((digest[offset] & 0x7f) << 24) |
+    ((digest[offset + 1] & 0xff) << 16) |
+    ((digest[offset + 2] & 0xff) << 8) |
+    (digest[offset + 3] & 0xff)
   )
-
   return String(binaryCode % 1_000_000).padStart(6, '0')
 }
 
@@ -107,232 +109,79 @@ function generateTotpCode(secretHex, stepOffset = 0) {
 }
 
 function verifyTotpCode(secretHex, submittedCode) {
-  const sanitizedCode = String(submittedCode || '').replace(/\D/g, '')
-  if (sanitizedCode.length !== 6) {
-    return false
-  }
-
+  const sanitized = String(submittedCode || '').replace(/\D/g, '')
+  if (sanitized.length !== 6) return false
+  const submittedBuf = Buffer.from(sanitized, 'utf8')
   for (let offset = -1; offset <= 1; offset += 1) {
-    if (generateTotpCode(secretHex, offset) === sanitizedCode) {
+    const expected = generateTotpCode(secretHex, offset)
+    if (expected.length === 6 && crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), submittedBuf)) {
       return true
     }
   }
-
   return false
 }
 
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const unitIndex = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
-  const value = bytes / (1024 ** unitIndex)
-  return `${value.toFixed(value >= 10 || unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`
-}
-
-async function getDirectorySize(targetPath) {
-  const exists = await fs.pathExists(targetPath)
-  if (!exists) {
-    return 0
-  }
-
-  const stats = await fs.stat(targetPath)
-  if (stats.isFile()) {
-    return stats.size
-  }
-
-  if (!stats.isDirectory()) {
-    return 0
-  }
-
-  const entries = await fs.readdir(targetPath)
-  const sizes = await Promise.all(entries.map((entry) => getDirectorySize(`${targetPath}/${entry}`)))
-  return sizes.reduce((total, size) => total + size, 0)
-}
-
-async function readJsonLines(filePath) {
-  const exists = await fs.pathExists(filePath)
-  if (!exists) {
-    return []
-  }
-
-  const fileContents = await fs.readFile(filePath, 'utf8')
-  return fileContents
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      try {
-        return JSON.parse(line)
-      } catch {
-        return null
-      }
-    })
-    .filter(Boolean)
-}
-
-function getLastSevenDays() {
-  const days = []
-  const now = new Date()
-  for (let index = 6; index >= 0; index -= 1) {
-    const date = new Date(now)
-    date.setUTCDate(now.getUTCDate() - index)
-    days.push(date.toISOString().slice(0, 10))
-  }
-  return days
-}
-
-function getLastTwentyFourHours() {
-  const buckets = []
-  const now = new Date()
-  now.setUTCMinutes(0, 0, 0)
-  for (let index = 23; index >= 0; index -= 1) {
-    const date = new Date(now)
-    date.setUTCHours(now.getUTCHours() - index)
-    buckets.push(date.toISOString().slice(11, 16))
-  }
-  return buckets
-}
-
-function summarizeByDay(rows, field) {
-  const base = Object.fromEntries(getLastSevenDays().map((day) => [day, 0]))
-  for (const row of rows) {
-    if (row?.bucket && row.bucket in base) {
-      base[row.bucket] = Number(row[field] || 0)
+function base32Encode(hexString) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+  const buf = Buffer.from(hexString, 'hex')
+  let bits = 0
+  let value = 0
+  let output = ''
+  for (const byte of buf) {
+    value = (value << 8) | byte
+    bits += 8
+    while (bits >= 5) {
+      output += alphabet[(value >>> (bits - 5)) & 31]
+      bits -= 5
     }
   }
-  return getLastSevenDays().map((day) => ({
-    label: day.slice(5),
-    value: base[day],
-  }))
-}
-
-function summarizeTrafficByDay(auditEntries) {
-  const base = Object.fromEntries(getLastSevenDays().map((day) => [day, 0]))
-  for (const entry of auditEntries) {
-    const bucket = String(entry.timestamp || '').slice(0, 10)
-    if (bucket in base) {
-      base[bucket] += 1
-    }
-  }
-  return getLastSevenDays().map((day) => ({
-    label: day.slice(5),
-    requests: base[day],
-  }))
-}
-
-function summarizeSystemLoad(auditEntries) {
-  const buckets = Object.fromEntries(
-    getLastTwentyFourHours().map((hour) => [hour, { requests: 0, durationTotal: 0, errors: 0 }])
-  )
-
-  for (const entry of auditEntries) {
-    const hour = String(entry.timestamp || '').slice(11, 16)
-    const bucket = buckets[hour]
-    if (!bucket) continue
-    bucket.requests += 1
-    bucket.durationTotal += Number(entry.durationMs || 0)
-    if (Number(entry.statusCode || 0) >= 500) {
-      bucket.errors += 1
-    }
-  }
-
-  return getLastTwentyFourHours().map((hour) => {
-    const bucket = buckets[hour]
-    return {
-      hour,
-      requests: bucket.requests,
-      latency: bucket.requests ? Math.round(bucket.durationTotal / bucket.requests) : 0,
-      errors: bucket.errors,
-    }
-  })
-}
-
-function buildTopEndpoints(auditEntries) {
-  const counts = new Map()
-  for (const entry of auditEntries) {
-    const path = String(entry.path || '')
-    const normalized = path.split('?')[0].split('/').slice(0, 4).join('/') || path
-    counts.set(normalized, (counts.get(normalized) || 0) + 1)
-  }
-
-  return [...counts.entries()]
-    .sort((left, right) => right[1] - left[1])
-    .slice(0, 5)
-    .map(([path, requests]) => ({ path, requests }))
-}
-
-function buildApiHealth(auditEntries) {
-  return API_GROUPS.map((group) => {
-    const records = auditEntries.filter((entry) => String(entry.path || '').startsWith(group.prefix))
-    const errors = records.filter((entry) => Number(entry.statusCode || 0) >= 500).length
-    const avgDuration = records.length
-      ? Math.round(records.reduce((total, entry) => total + Number(entry.durationMs || 0), 0) / records.length)
-      : 0
-
-    const latestStatus = records.length ? Number(records[records.length - 1].statusCode || 0) : 0
-    const status = !records.length
-      ? 'idle'
-      : latestStatus >= 500
-        ? 'degraded'
-        : 'online'
-
-    return {
-      key: group.key,
-      label: group.label,
-      route: group.prefix,
-      status,
-      requests: records.length,
-      errorRate: records.length ? Math.round((errors / records.length) * 100) : 0,
-      avgDuration,
-      lastStatusCode: latestStatus || null,
-    }
-  })
+  if (bits > 0) output += alphabet[(value << (5 - bits)) & 31]
+  return output
 }
 
 function normalizeSystemSettings(payload = {}, currentSettings = cloneDefaultSettings()) {
-  const nextSettings = cloneDefaultSettings()
-
-  nextSettings.security.requireAdmin2fa = typeof payload?.security?.requireAdmin2fa === 'boolean'
+  const next = cloneDefaultSettings()
+  next.security.requireAdmin2fa = typeof payload?.security?.requireAdmin2fa === 'boolean'
     ? payload.security.requireAdmin2fa
     : currentSettings.security.requireAdmin2fa
-  nextSettings.security.ipMonitoring = typeof payload?.security?.ipMonitoring === 'boolean'
+  next.security.ipMonitoring = typeof payload?.security?.ipMonitoring === 'boolean'
     ? payload.security.ipMonitoring
     : currentSettings.security.ipMonitoring
-  nextSettings.security.sessionTimeoutMinutes = Number.isFinite(Number(payload?.security?.sessionTimeoutMinutes))
+  next.security.sessionTimeoutMinutes = Number.isFinite(Number(payload?.security?.sessionTimeoutMinutes))
     ? Math.min(Math.max(Number(payload.security.sessionTimeoutMinutes), 5), 240)
     : currentSettings.security.sessionTimeoutMinutes
 
-  nextSettings.platform.registrationsOpen = typeof payload?.platform?.registrationsOpen === 'boolean'
+  next.platform.registrationsOpen = typeof payload?.platform?.registrationsOpen === 'boolean'
     ? payload.platform.registrationsOpen
     : currentSettings.platform.registrationsOpen
-  nextSettings.platform.maintenanceMode = typeof payload?.platform?.maintenanceMode === 'boolean'
+  next.platform.maintenanceMode = typeof payload?.platform?.maintenanceMode === 'boolean'
     ? payload.platform.maintenanceMode
     : currentSettings.platform.maintenanceMode
-  nextSettings.platform.releaseChannel = ['stable', 'canary'].includes(payload?.platform?.releaseChannel)
+  next.platform.releaseChannel = ['stable', 'canary'].includes(payload?.platform?.releaseChannel)
     ? payload.platform.releaseChannel
     : currentSettings.platform.releaseChannel
 
-  nextSettings.api.publicApiEnabled = typeof payload?.api?.publicApiEnabled === 'boolean'
+  next.api.publicApiEnabled = typeof payload?.api?.publicApiEnabled === 'boolean'
     ? payload.api.publicApiEnabled
     : currentSettings.api.publicApiEnabled
-  nextSettings.api.webhookDelivery = typeof payload?.api?.webhookDelivery === 'boolean'
+  next.api.webhookDelivery = typeof payload?.api?.webhookDelivery === 'boolean'
     ? payload.api.webhookDelivery
     : currentSettings.api.webhookDelivery
-  nextSettings.api.requestsPerMinute = Number.isFinite(Number(payload?.api?.requestsPerMinute))
+  next.api.requestsPerMinute = Number.isFinite(Number(payload?.api?.requestsPerMinute))
     ? Math.min(Math.max(Number(payload.api.requestsPerMinute), 20), 1000)
     : currentSettings.api.requestsPerMinute
 
-  nextSettings.support.priorityQueue = typeof payload?.support?.priorityQueue === 'boolean'
+  next.support.priorityQueue = typeof payload?.support?.priorityQueue === 'boolean'
     ? payload.support.priorityQueue
     : currentSettings.support.priorityQueue
-  nextSettings.support.incidentMode = typeof payload?.support?.incidentMode === 'boolean'
+  next.support.incidentMode = typeof payload?.support?.incidentMode === 'boolean'
     ? payload.support.incidentMode
     : currentSettings.support.incidentMode
-  nextSettings.support.slaTargetMinutes = Number.isFinite(Number(payload?.support?.slaTargetMinutes))
+  next.support.slaTargetMinutes = Number.isFinite(Number(payload?.support?.slaTargetMinutes))
     ? Math.min(Math.max(Number(payload.support.slaTargetMinutes), 5), 240)
     : currentSettings.support.slaTargetMinutes
 
-  return nextSettings
+  return next
 }
 
 async function ensureSystemSettings(db) {
@@ -344,259 +193,94 @@ async function ensureSystemSettings(db) {
         settings: normalizeSystemSettings(JSON.parse(existing.settings || '{}'), cloneDefaultSettings()),
       }
     } catch {
-      return {
-        id: existing.id,
-        settings: cloneDefaultSettings(),
-      }
+      return { id: existing.id, settings: cloneDefaultSettings() }
     }
   }
-
   const settingsId = uuidv4()
   const settings = cloneDefaultSettings()
   await db
-    .prepare(
-      `INSERT INTO admin_system_settings (id, settings, updated_at)
-       VALUES (?, ?, CURRENT_TIMESTAMP)`
-    )
+    .prepare('INSERT INTO admin_system_settings (id, settings, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)')
     .run(settingsId, JSON.stringify(settings))
-
   return { id: settingsId, settings }
 }
 
-async function buildDashboardData(db, runtime) {
-  const { auditLogPath, securityLogPath } = getLogPaths()
+async function completeAdminSession(db, req, admin, ipAddress) {
+  const permissions = getAdminPermissions(admin.role)
+  const trustedIp = !admin.last_login_ip || admin.last_login_ip === ipAddress
 
-  const [
-    totalUsersRow,
-    newRegistrationsRow,
-    verifiedUsersRow,
-    suspendedUsersRow,
-    totalTracksRow,
-    totalPlaylistsRow,
-    totalAnalysesRow,
-    totalPresetsRow,
-    recentTracks,
-    recentPlaylists,
-    recentUsers,
-    userGrowthRows,
-    auditEntries,
-    securityEntries,
-    settingsState,
-  ] = await Promise.all([
-    db.prepare('SELECT COUNT(*) AS count FROM users').get(),
-    db.prepare("SELECT COUNT(*) AS count FROM users WHERE created_at >= datetime('now', '-7 days')").get(),
-    db.prepare('SELECT COUNT(*) AS count FROM users WHERE is_verified = 1').get(),
-    db.prepare("SELECT COUNT(*) AS count FROM users WHERE account_status = 'suspended'").get(),
-    db.prepare('SELECT COUNT(*) AS count FROM tracks').get(),
-    db.prepare('SELECT COUNT(*) AS count FROM playlists').get(),
-    db.prepare('SELECT COUNT(*) AS count FROM analysis_results').get(),
-    db.prepare('SELECT COUNT(*) AS count FROM visual_presets').get(),
-    db
-      .prepare(
-        `SELECT tracks.id, tracks.title, tracks.artist, tracks.created_at, users.name AS owner_name
-         FROM tracks
-         LEFT JOIN users ON users.id = tracks.user_id
-         ORDER BY tracks.created_at DESC
-         LIMIT 4`
-      )
-      .all(),
-    db
-      .prepare(
-        `SELECT playlists.id, playlists.name, playlists.created_at, users.name AS owner_name
-         FROM playlists
-         LEFT JOIN users ON users.id = playlists.user_id
-         ORDER BY playlists.created_at DESC
-         LIMIT 4`
-      )
-      .all(),
-    db
-      .prepare(
-        `SELECT id, name, email, created_at, account_status, is_verified
-         FROM users
-         ORDER BY created_at DESC
-         LIMIT 5`
-      )
-      .all(),
-    db
-      .prepare(
-        `SELECT substr(created_at, 1, 10) AS bucket, COUNT(*) AS total
-         FROM users
-         WHERE created_at >= datetime('now', '-6 days')
-         GROUP BY substr(created_at, 1, 10)
-         ORDER BY bucket ASC`
-      )
-      .all(),
-    readJsonLines(auditLogPath),
-    readJsonLines(securityLogPath),
-    ensureSystemSettings(db),
-  ])
+  await db
+    .prepare(
+      `UPDATE admin_users
+       SET last_login_at = CURRENT_TIMESTAMP,
+           last_login_ip = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    )
+    .run(ipAddress, admin.id)
 
-  const now = Date.now()
-  const last24Hours = auditEntries.filter((entry) => now - Date.parse(entry.timestamp || 0) <= 24 * 60 * 60 * 1000)
-  const last30Minutes = auditEntries.filter((entry) => now - Date.parse(entry.timestamp || 0) <= 30 * 60 * 1000)
-  const securityLast24Hours = securityEntries.filter(
-    (entry) => now - Date.parse(entry.timestamp || 0) <= 24 * 60 * 60 * 1000
+  await recordAdminAudit(db, req, {
+    action: 'admin_login_success',
+    targetType: 'admin_user',
+    targetId: admin.id,
+    after: { trustedIp, twoFactorEnabled: Boolean(admin.two_factor_enabled) },
+    adminOverride: { id: admin.id, email: admin.email, role: admin.role },
+  })
+
+  const token = issueAccessToken(
+    { id: admin.id },
+    'admin',
+    {
+      adminId: admin.id,
+      role: admin.role,
+      permissions,
+      email: admin.email,
+      name: admin.name,
+    }
   )
 
-  const activeSessions = new Set(
-    last30Minutes
-      .filter((entry) => entry.userId || entry.ip)
-      .map((entry) => entry.userId || entry.ip)
-  ).size
-
-  const apiRequests = last24Hours.length
-  const systemErrors = last24Hours.filter((entry) => Number(entry.statusCode || 0) >= 500).length
-  const securityAlerts = securityLast24Hours.filter(
-    (entry) => String(entry.type || '').includes('failed') || String(entry.type || '').includes('detected')
-  ).length
-
-  const recentContent = [
-    ...recentTracks.map((track) => ({
-      id: track.id,
-      type: 'Track',
-      title: track.title || 'Untitled Track',
-      subtitle: track.artist || track.owner_name || 'Unknown Artist',
-      createdAt: track.created_at,
-      status: 'Live',
-    })),
-    ...recentPlaylists.map((playlist) => ({
-      id: playlist.id,
-      type: 'Playlist',
-      title: playlist.name || 'Untitled Playlist',
-      subtitle: playlist.owner_name || 'Unknown Owner',
-      createdAt: playlist.created_at,
-      status: 'Published',
-    })),
-  ]
-    .sort((left, right) => Date.parse(right.createdAt || 0) - Date.parse(left.createdAt || 0))
-    .slice(0, 6)
-
-  const recentSecurityEvents = securityEntries
-    .slice(-6)
-    .reverse()
-    .map((entry) => ({
-      type: entry.type,
-      timestamp: entry.timestamp,
-      ip: entry.ip || 'unknown',
-      details: [
-        entry.email,
-        entry.reason,
-        entry.role ? ADMIN_ROLE_LABELS[entry.role] || entry.role : null,
-      ]
-        .filter(Boolean)
-        .join(' | '),
-    }))
-
-  const adminIpHistory = securityEntries
-    .filter((entry) => entry.type === 'admin_login_success')
-    .slice(-6)
-    .reverse()
-    .map((entry) => ({
-      timestamp: entry.timestamp,
-      ip: entry.ip || 'unknown',
-      admin: entry.email || entry.adminId || 'admin',
-      trusted: Boolean(entry.trustedIp),
-    }))
-
-  const topEndpoints = buildTopEndpoints(last24Hours)
-  const apiHealth = buildApiHealth(last24Hours)
-  const systemLoad = summarizeSystemLoad(last24Hours)
-
-  const [dbStats, uploadsSize, tempSize] = await Promise.all([
-    fs.stat(runtime.dbPath).catch(() => ({ size: 0 })),
-    getDirectorySize(runtime.uploadsDir),
-    getDirectorySize(runtime.tempDir),
-  ])
-
-  const memoryUsage = process.memoryUsage()
-  const rateLimitStatus = getRateLimitStatus()
-
   return {
-    overview: {
-      widgets: [
-        { key: 'totalUsers', label: 'Total Users', value: Number(totalUsersRow?.count || 0), tone: 'primary' },
-        { key: 'activeSessions', label: 'Active Sessions', value: activeSessions, tone: 'info' },
-        {
-          key: 'serverStatus',
-          label: 'Server Status',
-          value: rateLimitStatus.protectionMode ? 'Protected' : 'Operational',
-          tone: rateLimitStatus.protectionMode ? 'warning' : 'success',
-        },
-        { key: 'apiRequests', label: 'API Requests / 24h', value: apiRequests, tone: 'info' },
-        { key: 'newRegistrations', label: 'New Registrations', value: Number(newRegistrationsRow?.count || 0), tone: 'success' },
-        { key: 'systemErrors', label: 'System Errors / 24h', value: systemErrors, tone: systemErrors ? 'error' : 'success' },
-        { key: 'securityAlerts', label: 'Security Alerts', value: securityAlerts, tone: securityAlerts ? 'warning' : 'success' },
-      ],
-      charts: {
-        userGrowth: summarizeByDay(userGrowthRows, 'total'),
-        trafficAnalytics: summarizeTrafficByDay(last24Hours.filter((entry) => String(entry.path || '').startsWith('/api/'))),
-        systemLoad,
-      },
-    },
-    users: {
-      totals: {
-        total: Number(totalUsersRow?.count || 0),
-        verified: Number(verifiedUsersRow?.count || 0),
-        suspended: Number(suspendedUsersRow?.count || 0),
-      },
-      recent: recentUsers.map((user) => ({
-        id: user.id,
-        name: user.name || 'Unnamed User',
-        email: user.email,
-        createdAt: user.created_at,
-        status: user.account_status,
-        verified: Boolean(user.is_verified),
-      })),
-    },
-    content: {
-      totals: {
-        tracks: Number(totalTracksRow?.count || 0),
-        playlists: Number(totalPlaylistsRow?.count || 0),
-        analyses: Number(totalAnalysesRow?.count || 0),
-        presets: Number(totalPresetsRow?.count || 0),
-      },
-      recent: recentContent,
-    },
-    settings: settingsState.settings,
-    apis: apiHealth,
-    security: {
-      events: recentSecurityEvents,
-      ipMonitoring: adminIpHistory,
-    },
-    analytics: {
-      topEndpoints,
-      failureRate: apiRequests ? Math.round((systemErrors / apiRequests) * 100) : 0,
-      successRate: apiRequests ? Math.max(0, 100 - Math.round((systemErrors / apiRequests) * 100)) : 100,
-    },
-    infrastructure: {
-      uptimeMinutes: Math.round(process.uptime() / 60),
-      cpuLoad1m: Number(os.loadavg()[0].toFixed(2)),
-      rssMemoryMb: Math.round(memoryUsage.rss / (1024 * 1024)),
-      heapUsedMb: Math.round(memoryUsage.heapUsed / (1024 * 1024)),
-      databaseSize: formatBytes(dbStats.size || 0),
-      uploadsSize: formatBytes(uploadsSize),
-      tempSize: formatBytes(tempSize),
-      rateLimit: rateLimitStatus,
+    token,
+    admin: {
+      id: admin.id,
+      name: admin.name,
+      email: admin.email,
+      role: admin.role,
+      roleLabel: ADMIN_ROLE_LABELS[admin.role] || admin.role,
+      permissions,
+      twoFactorEnabled: Boolean(admin.two_factor_enabled),
+      lastLoginAt: new Date().toISOString(),
+      currentIp: ipAddress,
+      trustedIp,
     },
   }
 }
 
+// ── Authentication & 2FA ──────────────────────────────────────────────────────
+
 router.post('/login', authRateLimiter, async (req, res) => {
   cleanupExpiredChallenges()
-
   try {
     const email = assertEmail(req.body.email)
     const password = assertString(req.body.password, 'password', { min: 8, max: 128 })
     const db = req.app.locals.db
-    const ipAddress = getClientIp(req)
+    const ipAddress = getTrustedClientIp(req)
+    const lockKey = `admin:${email}:${ipAddress}`
+    const lockState = isLoginLocked(lockKey)
+    if (lockState.locked) {
+      const retryAfterSeconds = Math.ceil(lockState.retryAfterMs / 1000)
+      res.setHeader('Retry-After', retryAfterSeconds)
+      return res.status(423).json({
+        error: 'Admin login temporarily locked due to repeated failed attempts',
+        retryAfterSeconds,
+      })
+    }
 
     const admin = await db.prepare('SELECT * FROM admin_users WHERE email = ?').get(email)
-
     if (!admin) {
+      registerLoginFailure(lockKey)
       logSecurityEvent('admin_failed_login', { email, reason: 'admin_not_found' }, req)
       return res.status(401).json({ error: 'Invalid admin credentials' })
     }
-
     if (admin.account_status === 'suspended') {
       logSecurityEvent('admin_failed_login', { adminId: admin.id, email, reason: 'admin_suspended' }, req)
       return res.status(403).json({ error: 'Admin account is suspended' })
@@ -604,8 +288,27 @@ router.post('/login', authRateLimiter, async (req, res) => {
 
     const isValidPassword = await bcrypt.compare(password, admin.password)
     if (!isValidPassword) {
+      const failState = registerLoginFailure(lockKey)
       logSecurityEvent('admin_failed_login', { adminId: admin.id, email, reason: 'invalid_password' }, req)
+      if (failState.lockedUntil) {
+        const retryAfterSeconds = Math.ceil((failState.lockedUntil - Date.now()) / 1000)
+        res.setHeader('Retry-After', retryAfterSeconds)
+        return res.status(423).json({
+          error: 'Admin login temporarily locked due to repeated failed attempts',
+          retryAfterSeconds,
+        })
+      }
       return res.status(401).json({ error: 'Invalid admin credentials' })
+    }
+
+    clearLoginFailures(lockKey)
+
+    const { settings } = await ensureSystemSettings(db)
+    const enforceTwoFactor = Boolean(admin.two_factor_enabled) && settings.security.requireAdmin2fa !== false
+
+    if (!enforceTwoFactor) {
+      const session = await completeAdminSession(db, req, admin, ipAddress)
+      return res.json({ requiresTwoFactor: false, ...session })
     }
 
     const challengeToken = crypto.randomUUID()
@@ -620,7 +323,7 @@ router.post('/login', authRateLimiter, async (req, res) => {
 
     logSecurityEvent('admin_password_verified', { adminId: admin.id, email, role: admin.role }, req)
 
-    res.json({
+    return res.json({
       requiresTwoFactor: true,
       challengeToken,
       expiresAt: new Date(expiresAt).toISOString(),
@@ -640,10 +343,7 @@ router.post('/login', authRateLimiter, async (req, res) => {
         : generateTotpCode(admin.two_factor_secret || DEVELOPMENT_TOTP_SECRET),
     })
   } catch (error) {
-    if (error instanceof ValidationError) {
-      return sendValidationError(res, error)
-    }
-
+    if (error instanceof ValidationError) return sendValidationError(res, error)
     console.error('Admin login error:', error)
     return res.status(500).json({ error: 'Failed to login as admin' })
   }
@@ -651,7 +351,6 @@ router.post('/login', authRateLimiter, async (req, res) => {
 
 router.post('/verify-2fa', authRateLimiter, async (req, res) => {
   cleanupExpiredChallenges()
-
   try {
     const challengeToken = assertString(req.body.challengeToken, 'challengeToken', { min: 8, max: 200 })
     const code = assertString(req.body.code, 'code', { min: 6, max: 6 })
@@ -662,88 +361,33 @@ router.post('/verify-2fa', authRateLimiter, async (req, res) => {
       return res.status(401).json({ error: '2FA challenge expired. Please login again.' })
     }
 
-    const ipAddress = getClientIp(req)
+    const ipAddress = getTrustedClientIp(req)
     if (challenge.ipAddress !== ipAddress) {
       pendingAdminChallenges.delete(challengeToken)
-      logSecurityEvent('admin_challenge_ip_mismatch', { adminId: challenge.adminId, expectedIp: challenge.ipAddress }, req)
-      return res.status(401).json({ error: 'IP changed during admin verification. Please login again.' })
+      logSecurityEvent('admin_challenge_ip_mismatch', { adminId: challenge.adminId }, req)
+      return res.status(401).json({ error: 'IP changed during verification. Please login again.' })
     }
 
     const db = req.app.locals.db
     const admin = await db.prepare('SELECT * FROM admin_users WHERE id = ?').get(challenge.adminId)
-
     if (!admin) {
       pendingAdminChallenges.delete(challengeToken)
       return res.status(404).json({ error: 'Admin account not found' })
     }
 
-    const isValidCode = verifyTotpCode(admin.two_factor_secret || DEVELOPMENT_TOTP_SECRET, code)
-    if (!isValidCode) {
-      logSecurityEvent('admin_failed_2fa', { adminId: admin.id, email: admin.email, role: admin.role }, req)
+    const secretHex = process.env.NODE_ENV === 'production'
+      ? admin.two_factor_secret
+      : (admin.two_factor_secret || DEVELOPMENT_TOTP_SECRET)
+    if (!verifyTotpCode(secretHex, code)) {
+      logSecurityEvent('admin_failed_2fa', { adminId: admin.id, email: admin.email }, req)
       return res.status(401).json({ error: 'Invalid verification code' })
     }
 
     pendingAdminChallenges.delete(challengeToken)
-
-    const permissions = getAdminPermissions(admin.role)
-    const trustedIp = !admin.last_login_ip || admin.last_login_ip === ipAddress
-
-    await db
-      .prepare(
-        `UPDATE admin_users
-         SET last_login_at = CURRENT_TIMESTAMP,
-             last_login_ip = ?,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?`
-      )
-      .run(ipAddress, admin.id)
-
-    if (!trustedIp) {
-      logSecurityEvent('admin_new_ip_detected', { adminId: admin.id, email: admin.email, role: admin.role }, req)
-    }
-
-    logSecurityEvent(
-      'admin_login_success',
-      {
-        adminId: admin.id,
-        email: admin.email,
-        role: admin.role,
-        trustedIp,
-      },
-      req
-    )
-
-    const token = issueAccessToken(
-      { id: admin.id },
-      'admin',
-      {
-        adminId: admin.id,
-        role: admin.role,
-        permissions,
-        email: admin.email,
-        name: admin.name,
-      }
-    )
-
-    return res.json({
-      token,
-      admin: {
-        id: admin.id,
-        name: admin.name,
-        email: admin.email,
-        role: admin.role,
-        roleLabel: ADMIN_ROLE_LABELS[admin.role] || admin.role,
-        permissions,
-        lastLoginAt: new Date().toISOString(),
-        currentIp: ipAddress,
-        trustedIp,
-      },
-    })
+    const session = await completeAdminSession(db, req, admin, ipAddress)
+    return res.json(session)
   } catch (error) {
-    if (error instanceof ValidationError) {
-      return sendValidationError(res, error)
-    }
-
+    if (error instanceof ValidationError) return sendValidationError(res, error)
     console.error('Admin verify 2FA error:', error)
     return res.status(500).json({ error: 'Failed to verify admin code' })
   }
@@ -753,16 +397,10 @@ router.get('/profile', requireAdminAuth, async (req, res) => {
   try {
     const db = req.app.locals.db
     const admin = await db
-      .prepare(
-        `SELECT id, name, email, role, last_login_at, last_login_ip, created_at
-         FROM admin_users
-         WHERE id = ?`
-      )
+      .prepare('SELECT id, name, email, role, two_factor_enabled, last_login_at, last_login_ip, created_at FROM admin_users WHERE id = ?')
       .get(req.admin.id)
 
-    if (!admin) {
-      return res.status(404).json({ error: 'Admin not found' })
-    }
+    if (!admin) return res.status(404).json({ error: 'Admin not found' })
 
     return res.json({
       admin: {
@@ -772,9 +410,10 @@ router.get('/profile', requireAdminAuth, async (req, res) => {
         role: admin.role,
         roleLabel: ADMIN_ROLE_LABELS[admin.role] || admin.role,
         permissions: req.admin.permissions,
+        twoFactorEnabled: Boolean(admin.two_factor_enabled),
         lastLoginAt: admin.last_login_at,
         lastLoginIp: admin.last_login_ip,
-        currentIp: getClientIp(req),
+        currentIp: getTrustedClientIp(req),
         createdAt: admin.created_at,
       },
     })
@@ -784,9 +423,57 @@ router.get('/profile', requireAdminAuth, async (req, res) => {
   }
 })
 
+router.post('/2fa/setup', requireAdminAuth, async (req, res) => {
+  try {
+    const secretHex = crypto.randomBytes(20).toString('hex')
+    const db = req.app.locals.db
+    await db
+      .prepare('UPDATE admin_users SET two_factor_secret = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(secretHex, req.admin.id)
+
+    const base32 = base32Encode(secretHex)
+    const otpauthUrl = `otpauth://totp/SoundItDJ:${encodeURIComponent(req.admin.email)}?secret=${base32}&issuer=SoundItDJ`
+    return res.json({ secretBase32: base32, otpauthUrl })
+  } catch (error) {
+    console.error('Admin 2FA setup error:', error)
+    return res.status(500).json({ error: 'Failed to generate 2FA secret' })
+  }
+})
+
+router.post('/2fa/enable', requireAdminAuth, async (req, res) => {
+  try {
+    const code = assertString(req.body.code, 'code', { min: 6, max: 6 })
+    const db = req.app.locals.db
+    const admin = await db.prepare('SELECT id, two_factor_secret FROM admin_users WHERE id = ?').get(req.admin.id)
+    if (!admin || !verifyTotpCode(admin.two_factor_secret, code)) {
+      return res.status(400).json({ error: 'Invalid 6-digit authenticator code' })
+    }
+    await db.prepare('UPDATE admin_users SET two_factor_enabled = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(req.admin.id)
+    await recordAdminAudit(db, req, { action: 'admin_2fa_enabled', targetType: 'admin_user', targetId: req.admin.id })
+    return res.json({ success: true, twoFactorEnabled: true })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to enable 2FA' })
+  }
+})
+
+router.post('/2fa/disable', requireAdminAuth, async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    await db.prepare('UPDATE admin_users SET two_factor_enabled = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(req.admin.id)
+    await recordAdminAudit(db, req, { action: 'admin_2fa_disabled', targetType: 'admin_user', targetId: req.admin.id })
+    return res.json({ success: true, twoFactorEnabled: false })
+  } catch {
+    return res.status(500).json({ error: 'Failed to disable 2FA' })
+  }
+})
+
+// ── Dashboard & Reports ───────────────────────────────────────────────────────
+
 router.get('/dashboard', requireAdminAuth, requireAdminPermission('dashboard.read'), async (req, res) => {
   try {
-    const payload = await buildDashboardData(req.app.locals.db, req.app.locals.runtime)
+    const range = ['24h', '7d', '30d', '1y'].includes(req.query.range) ? req.query.range : '7d'
+    const payload = await buildDashboardData(req.app.locals.db, req.app.locals.runtime, range)
     return res.json(payload)
   } catch (error) {
     console.error('Admin dashboard error:', error)
@@ -794,66 +481,189 @@ router.get('/dashboard', requireAdminAuth, requireAdminPermission('dashboard.rea
   }
 })
 
+router.get('/reports/export', requireAdminAuth, requireAdminPermission('reports.export'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const type = String(req.query.type || 'users').toLowerCase()
+    let csv = ''
+    let filename = `sounditdj-${type}-${new Date().toISOString().slice(0, 10)}.csv`
+
+    if (type === 'users') {
+      const rows = await db
+        .prepare('SELECT id, email, name, dj_name, account_status, is_verified, email_verified, subscription_tier, created_at, last_login_at FROM users ORDER BY created_at DESC LIMIT 5000')
+        .all()
+      csv = toCsv(['id', 'email', 'name', 'dj_name', 'account_status', 'is_verified', 'email_verified', 'subscription_tier', 'created_at', 'last_login_at'], rows)
+    } else if (type === 'library-summary' || type === 'tracks') {
+      const ov = await buildLibraryOverview(db)
+      const summaryRows = [
+        { metric: 'total_tracks', count: ov.totals.totalTracks },
+        { metric: 'with_bpm', count: ov.totals.withBpm },
+        { metric: 'with_key', count: ov.totals.withKey },
+        { metric: 'with_artwork', count: ov.totals.withArtwork },
+        { metric: 'analyzed', count: ov.totals.analyzed },
+        { metric: 'missing_bpm', count: ov.missingMetadata.bpm },
+        { metric: 'missing_key', count: ov.missingMetadata.key },
+        { metric: 'duplicate_groups', count: ov.duplicates.totalGroups },
+      ]
+      csv = toCsv(['metric', 'count'], summaryRows)
+    } else if (type === 'transactions') {
+      const rows = await db
+        .prepare('SELECT id, user_id, amount_cents, currency, tx_type, status, reference, notes, created_at FROM billing_transactions ORDER BY created_at DESC LIMIT 5000')
+        .all()
+      csv = toCsv(['id', 'user_id', 'amount_cents', 'currency', 'tx_type', 'status', 'reference', 'notes', 'created_at'], rows)
+    } else if (type === 'audit') {
+      const rows = await db
+        .prepare('SELECT id, admin_email, admin_role, action, target_type, target_id, ip_address, result, created_at FROM admin_audit_logs ORDER BY created_at DESC LIMIT 5000')
+        .all()
+      csv = toCsv(['id', 'admin_email', 'admin_role', 'action', 'target_type', 'target_id', 'ip_address', 'result', 'created_at'], rows)
+    } else {
+      return res.status(400).json({ error: 'Invalid report type' })
+    }
+
+    await recordAdminAudit(db, req, { action: 'admin_report_exported', targetType: 'report', targetId: type })
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`)
+    return res.send(csv)
+  } catch (error) {
+    console.error('Export report error:', error)
+    return res.status(500).json({ error: 'Failed to export report' })
+  }
+})
+
+// ── User Management ───────────────────────────────────────────────────────────
+
 router.get('/users', requireAdminAuth, requireAdminPermission('users.read'), async (req, res) => {
   try {
     const db = req.app.locals.db
-    const searchTerm = assertOptionalString(req.query.search, 'search', { max: 80 })
-    const searchValue = searchTerm ? `%${searchTerm.toLowerCase()}%` : null
+    const search = assertOptionalString(req.query.search, 'search', { max: 80 })
+    const status = String(req.query.status || 'all').toLowerCase()
+    const verified = String(req.query.verified || 'all').toLowerCase()
+    const subscription = String(req.query.subscription || 'all').toLowerCase()
+    const page = Math.max(1, Number(req.query.page || 1))
+    const limit = Math.min(100, Math.max(5, Number(req.query.limit || 25)))
+    const offset = (page - 1) * limit
 
-    const users = searchValue
-      ? await db
-          .prepare(
-            `SELECT id, name, email, country, account_status, is_verified, created_at, last_login_ip, last_login_at
-             FROM users
-             WHERE lower(email) LIKE ? OR lower(COALESCE(name, '')) LIKE ?
-             ORDER BY created_at DESC`
-          )
-          .all(searchValue, searchValue)
-      : await db
-          .prepare(
-            `SELECT id, name, email, country, account_status, is_verified, created_at, last_login_ip, last_login_at
-             FROM users
-             ORDER BY created_at DESC`
-          )
-          .all()
+    const where = ['1=1']
+    const params = []
 
-    const auditEntries = await readJsonLines(getLogPaths().auditLogPath)
-    const activityMap = new Map()
-
-    for (const entry of auditEntries) {
-      if (!entry?.userId) continue
-      const existing = activityMap.get(entry.userId)
-      if (!existing || Date.parse(existing.timestamp || 0) < Date.parse(entry.timestamp || 0)) {
-        activityMap.set(entry.userId, {
-          timestamp: entry.timestamp,
-          ip: entry.ip,
-        })
-      }
+    if (search) {
+      const like = `%${search.toLowerCase()}%`
+      where.push("(lower(u.email) LIKE ? OR lower(COALESCE(u.name, '')) LIKE ? OR lower(COALESCE(u.dj_name, '')) LIKE ? OR lower(u.id) LIKE ?)")
+      params.push(like, like, like, like)
     }
+    if (status === 'active' || status === 'suspended') {
+      where.push("COALESCE(u.account_status, 'active') = ?")
+      params.push(status)
+    }
+    if (verified === 'verified') {
+      where.push('(u.is_verified = 1 OR u.email_verified = 1)')
+    } else if (verified === 'unverified') {
+      where.push('(COALESCE(u.is_verified, 0) = 0 AND COALESCE(u.email_verified, 0) = 0)')
+    }
+    if (subscription !== 'all') {
+      where.push("COALESCE(u.subscription_tier, 'free') = ?")
+      params.push(subscription)
+    }
+
+    const whereSql = where.join(' AND ')
+    const totalRow = await db.prepare(`SELECT COUNT(*) AS count FROM users u WHERE ${whereSql}`).get(...params)
+
+    const rows = await db
+      .prepare(
+        `SELECT u.id, u.name, u.dj_name, u.email, u.country, u.account_status, u.is_verified, u.email_verified,
+                u.dj_verified, u.subscription_tier, u.created_at, u.last_login_ip, u.last_login_at,
+                (SELECT COUNT(*) FROM tracks t WHERE t.user_id = u.id) AS track_count,
+                (SELECT COUNT(*) FROM playlists p WHERE p.user_id = u.id) AS playlist_count,
+                (SELECT COUNT(*) FROM dj_mixes m WHERE m.user_id = u.id) AS mix_count
+         FROM users u
+         WHERE ${whereSql}
+         ORDER BY u.created_at DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset)
 
     return res.json({
-      users: users.map((user) => {
-        const activity = activityMap.get(user.id)
-        return {
-          id: user.id,
-          name: user.name || 'Unnamed User',
-          email: user.email,
-          country: user.country || 'Unknown',
-          ipAddress: user.last_login_ip || activity?.ip || 'Unknown',
-          accountStatus: user.account_status || 'active',
-          isVerified: Boolean(user.is_verified),
-          registrationDate: user.created_at,
-          lastActiveAt: user.last_login_at || activity?.timestamp || null,
-        }
-      }),
+      total: Number(totalRow?.count || 0),
+      page,
+      limit,
+      users: rows.map((u) => ({
+        id: u.id,
+        name: u.name || 'Unnamed User',
+        djName: u.dj_name || null,
+        email: u.email,
+        country: u.country || 'Unknown',
+        ipAddress: u.last_login_ip || 'Unknown',
+        accountStatus: u.account_status || 'active',
+        isVerified: Boolean(u.is_verified || u.email_verified),
+        djVerified: Boolean(u.dj_verified),
+        subscriptionTier: u.subscription_tier || 'free',
+        trackCount: Number(u.track_count || 0),
+        playlistCount: Number(u.playlist_count || 0),
+        mixCount: Number(u.mix_count || 0),
+        registrationDate: u.created_at,
+        lastActiveAt: u.last_login_at || null,
+      })),
     })
   } catch (error) {
-    if (error instanceof ValidationError) {
-      return sendValidationError(res, error)
-    }
-
+    if (error instanceof ValidationError) return sendValidationError(res, error)
     console.error('Admin users error:', error)
     return res.status(500).json({ error: 'Failed to load platform users' })
+  }
+})
+
+router.get('/users/:id', requireAdminAuth, requireAdminPermission('users.read'), async (req, res) => {
+  try {
+    const userId = req.params.id
+    assertUUID(userId, 'id')
+    const db = req.app.locals.db
+
+    const user = await db
+      .prepare('SELECT id, email, name, dj_name, bio, profile_photo, country, account_status, is_verified, email_verified, dj_verified, subscription_tier, created_at, last_login_ip, last_login_at, suspended_at, suspended_reason FROM users WHERE id = ?')
+      .get(userId)
+
+    if (!user) return res.status(404).json({ error: 'User not found' })
+
+    const [
+      trackCount,
+      playlistCount,
+      mixCount,
+      subscriptions,
+      transactions,
+      tickets,
+      auditTimeline,
+      syncState,
+    ] = await Promise.all([
+      db.prepare('SELECT COUNT(*) AS count FROM tracks WHERE user_id = ?').get(userId),
+      db.prepare('SELECT COUNT(*) AS count FROM playlists WHERE user_id = ?').get(userId),
+      db.prepare('SELECT COUNT(*) AS count FROM dj_mixes WHERE user_id = ?').get(userId),
+      db.prepare('SELECT us.*, sp.name AS plan_name, sp.code AS plan_code FROM user_subscriptions us LEFT JOIN subscription_plans sp ON sp.id = us.plan_id WHERE us.user_id = ? ORDER BY us.started_at DESC LIMIT 10').all(userId),
+      db.prepare('SELECT id, amount_cents, currency, tx_type, status, reference, notes, created_at FROM billing_transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 15').all(userId),
+      db.prepare('SELECT id, subject, status, priority, created_at FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC LIMIT 10').all(userId).catch(() => []),
+      db.prepare('SELECT id, admin_email, action, after_json, ip_address, created_at FROM admin_audit_logs WHERE target_id = ? ORDER BY created_at DESC LIMIT 20').all(userId),
+      db.prepare('SELECT revision, last_synced_at, conflict_policy FROM sync_state WHERE user_id = ?').get(userId).catch(() => null),
+    ])
+
+    return res.json({
+      user: {
+        ...user,
+        isVerified: Boolean(user.is_verified || user.email_verified),
+        djVerified: Boolean(user.dj_verified),
+      },
+      stats: {
+        tracks: Number(trackCount?.count || 0),
+        playlists: Number(playlistCount?.count || 0),
+        mixes: Number(mixCount?.count || 0),
+      },
+      syncState,
+      subscriptions,
+      transactions,
+      tickets,
+      timeline: auditTimeline,
+    })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    console.error('Get user detail error:', error)
+    return res.status(500).json({ error: 'Failed to load user details' })
   }
 })
 
@@ -861,17 +671,11 @@ router.put('/users/:id/suspend', requireAdminAuth, requireAdminPermission('users
   try {
     const userId = req.params.id
     assertUUID(userId, 'id')
-
     const db = req.app.locals.db
     const user = await db.prepare('SELECT id, email, account_status FROM users WHERE id = ?').get(userId)
+    if (!user) return res.status(404).json({ error: 'User not found' })
 
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' })
-    }
-
-    const suspended = typeof req.body.suspended === 'boolean'
-      ? req.body.suspended
-      : user.account_status !== 'suspended'
+    const suspended = typeof req.body.suspended === 'boolean' ? req.body.suspended : user.account_status !== 'suspended'
     const reason = assertOptionalString(req.body.reason, 'reason', { max: 160 })
 
     await db
@@ -885,28 +689,17 @@ router.put('/users/:id/suspend', requireAdminAuth, requireAdminPermission('users
       )
       .run(suspended ? 'suspended' : 'active', suspended ? 1 : 0, suspended ? 1 : 0, reason, userId)
 
-    logSecurityEvent(
-      suspended ? 'admin_user_suspended' : 'admin_user_reactivated',
-      {
-        adminId: req.admin.id,
-        targetUserId: userId,
-        email: user.email,
-        reason,
-      },
-      req
-    )
-
-    return res.json({
-      success: true,
-      userId,
-      accountStatus: suspended ? 'suspended' : 'active',
+    await recordAdminAudit(db, req, {
+      action: suspended ? 'admin_user_suspended' : 'admin_user_reactivated',
+      targetType: 'user',
+      targetId: userId,
+      before: { accountStatus: user.account_status },
+      after: { accountStatus: suspended ? 'suspended' : 'active', reason },
     })
-  } catch (error) {
-    if (error instanceof ValidationError) {
-      return sendValidationError(res, error)
-    }
 
-    console.error('Suspend user error:', error)
+    return res.json({ success: true, userId, accountStatus: suspended ? 'suspended' : 'active' })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
     return res.status(500).json({ error: 'Failed to update user status' })
   }
 })
@@ -915,47 +708,77 @@ router.put('/users/:id/verify', requireAdminAuth, requireAdminPermission('users.
   try {
     const userId = req.params.id
     assertUUID(userId, 'id')
-
     const verified = typeof req.body.verified === 'boolean' ? req.body.verified : true
     const db = req.app.locals.db
-
-    const user = await db.prepare('SELECT id, email FROM users WHERE id = ?').get(userId)
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' })
-    }
+    const user = await db.prepare('SELECT id, email, is_verified, email_verified FROM users WHERE id = ?').get(userId)
+    if (!user) return res.status(404).json({ error: 'User not found' })
 
     await db
       .prepare(
         `UPDATE users
          SET is_verified = ?,
+             email_verified = ?,
              verified_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END,
+             verification_token = CASE WHEN ? THEN NULL ELSE verification_token END,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`
       )
-      .run(verified ? 1 : 0, verified ? 1 : 0, userId)
+      .run(verified ? 1 : 0, verified ? 1 : 0, verified ? 1 : 0, verified ? 1 : 0, userId)
 
-    logSecurityEvent(
-      verified ? 'admin_user_verified' : 'admin_user_unverified',
-      {
-        adminId: req.admin.id,
-        targetUserId: userId,
-        email: user.email,
-      },
-      req
-    )
+    await recordAdminAudit(db, req, {
+      action: verified ? 'admin_user_verified' : 'admin_user_unverified',
+      targetType: 'user',
+      targetId: userId,
+      before: { isVerified: Boolean(user.is_verified || user.email_verified) },
+      after: { isVerified: verified },
+    })
+
+    return res.json({ success: true, userId, isVerified: verified })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to update verification status' })
+  }
+})
+
+router.post('/users/:id/reset-password', requireAdminAuth, requireAdminPermission('users.reset_password'), async (req, res) => {
+  try {
+    const userId = req.params.id
+    assertUUID(userId, 'id')
+    const db = req.app.locals.db
+    const user = await db.prepare('SELECT id, email, name FROM users WHERE id = ?').get(userId)
+    if (!user) return res.status(404).json({ error: 'User not found' })
+
+    const verificationToken = crypto.randomBytes(32).toString('hex')
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+    await db
+      .prepare('UPDATE users SET verification_token = ?, verification_expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(verificationToken, expiresAt, userId)
+
+    let emailSent = false
+    if (isSmtpConfigured()) {
+      try {
+        const resMail = await sendVerificationEmail({ to: user.email, name: user.name, token: verificationToken })
+        emailSent = Boolean(resMail.sent)
+      } catch {
+        emailSent = false
+      }
+    }
+
+    await recordAdminAudit(db, req, {
+      action: 'admin_user_verification_reset_dispatched',
+      targetType: 'user',
+      targetId: userId,
+      after: { emailSent },
+    })
 
     return res.json({
       success: true,
-      userId,
-      isVerified: verified,
+      emailSent,
+      message: emailSent ? 'Verification link dispatched to user email.' : 'Token generated (SMTP not configured on server).',
     })
   } catch (error) {
-    if (error instanceof ValidationError) {
-      return sendValidationError(res, error)
-    }
-
-    console.error('Verify user error:', error)
-    return res.status(500).json({ error: 'Failed to update verification status' })
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to initiate reset workflow' })
   }
 })
 
@@ -963,36 +786,661 @@ router.delete('/users/:id', requireAdminAuth, requireAdminPermission('users.dele
   try {
     const userId = req.params.id
     assertUUID(userId, 'id')
-
     const db = req.app.locals.db
-    const user = await db.prepare('SELECT id, email FROM users WHERE id = ?').get(userId)
-
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' })
-    }
+    const user = await db.prepare('SELECT id, email, name FROM users WHERE id = ?').get(userId)
+    if (!user) return res.status(404).json({ error: 'User not found' })
 
     await db.prepare('DELETE FROM playlist_tracks WHERE playlist_id IN (SELECT id FROM playlists WHERE user_id = ?)').run(userId)
+    await db.prepare('DELETE FROM cue_points WHERE user_id = ?').run(userId)
+    await db.prepare('DELETE FROM track_loops WHERE user_id = ?').run(userId).catch(() => {})
     await db.prepare('DELETE FROM usb_exports WHERE user_id = ?').run(userId)
     await db.prepare('DELETE FROM analysis_results WHERE user_id = ?').run(userId)
     await db.prepare('DELETE FROM visual_presets WHERE user_id = ?').run(userId)
     await db.prepare('DELETE FROM user_settings WHERE user_id = ?').run(userId)
+    await db.prepare('DELETE FROM user_subscriptions WHERE user_id = ?').run(userId)
+    await db.prepare('DELETE FROM dj_mixes WHERE user_id = ?').run(userId)
     await db.prepare('DELETE FROM tracks WHERE user_id = ?').run(userId)
     await db.prepare('DELETE FROM playlists WHERE user_id = ?').run(userId)
+    await db.prepare('DELETE FROM playlist_folders WHERE user_id = ?').run(userId)
     await db.prepare('DELETE FROM users WHERE id = ?').run(userId)
 
-    logSecurityEvent('admin_user_deleted', { adminId: req.admin.id, targetUserId: userId, email: user.email }, req)
-
-    return res.json({
-      success: true,
-      userId,
+    await recordAdminAudit(db, req, {
+      action: 'admin_user_deleted',
+      targetType: 'user',
+      targetId: userId,
+      before: { email: user.email, name: user.name },
     })
-  } catch (error) {
-    if (error instanceof ValidationError) {
-      return sendValidationError(res, error)
-    }
 
+    return res.json({ success: true, userId })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
     console.error('Delete user error:', error)
     return res.status(500).json({ error: 'Failed to delete user' })
+  }
+})
+
+// ── DJ Management & Mix Moderation ────────────────────────────────────────────
+
+router.get('/djs', requireAdminAuth, requireAdminPermission('djs.read'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const search = assertOptionalString(req.query.search, 'search', { max: 80 })
+    const where = ["(COALESCE(TRIM(u.dj_name), '') != '' OR EXISTS (SELECT 1 FROM dj_mixes m WHERE m.user_id = u.id) OR u.dj_verified = 1)"]
+    const params = []
+    if (search) {
+      const like = `%${search.toLowerCase()}%`
+      where.push("(lower(COALESCE(u.dj_name, '')) LIKE ? OR lower(COALESCE(u.name, '')) LIKE ? OR lower(u.email) LIKE ?)")
+      params.push(like, like, like)
+    }
+
+    const djs = await db
+      .prepare(
+        `SELECT u.id, u.name, u.dj_name, u.email, u.bio, u.country, u.account_status, u.is_verified, u.dj_verified, u.created_at,
+                (SELECT COUNT(*) FROM dj_mixes m WHERE m.user_id = u.id) AS mix_count,
+                (SELECT COALESCE(SUM(m.plays), 0) FROM dj_mixes m WHERE m.user_id = u.id) AS total_plays,
+                (SELECT COUNT(*) FROM tracks t WHERE t.user_id = u.id) AS track_count
+         FROM users u
+         WHERE ${where.join(' AND ')}
+         ORDER BY total_plays DESC, u.created_at DESC
+         LIMIT 100`
+      )
+      .all(...params)
+
+    return res.json({ djs })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to load DJs' })
+  }
+})
+
+router.put('/djs/:id/badge', requireAdminAuth, requireAdminPermission('djs.manage'), async (req, res) => {
+  try {
+    const userId = req.params.id
+    assertUUID(userId, 'id')
+    const djVerified = Boolean(req.body.djVerified)
+    const db = req.app.locals.db
+    const user = await db.prepare('SELECT id, dj_verified FROM users WHERE id = ?').get(userId)
+    if (!user) return res.status(404).json({ error: 'DJ not found' })
+
+    await db.prepare('UPDATE users SET dj_verified = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(djVerified ? 1 : 0, userId)
+    await recordAdminAudit(db, req, {
+      action: djVerified ? 'admin_dj_badge_granted' : 'admin_dj_badge_revoked',
+      targetType: 'dj_profile',
+      targetId: userId,
+      before: { djVerified: Boolean(user.dj_verified) },
+      after: { djVerified },
+    })
+    return res.json({ success: true, userId, djVerified })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to update DJ badge' })
+  }
+})
+
+router.get('/mixes', requireAdminAuth, requireAdminPermission('content.read'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const rows = await db
+      .prepare(
+        `SELECT m.id, m.user_id, m.title, m.artist, m.genre, m.duration, COALESCE(m.plays, 0) AS plays, COALESCE(m.likes, 0) AS likes,
+                COALESCE(m.status, 'published') AS status, m.moderation_note, m.created_at, u.email AS owner_email
+         FROM dj_mixes m
+         LEFT JOIN users u ON u.id = m.user_id
+         ORDER BY m.created_at DESC
+         LIMIT 100`
+      )
+      .all()
+    return res.json({ mixes: rows })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load mixes' })
+  }
+})
+
+router.put('/mixes/:id/status', requireAdminAuth, requireAdminPermission('content.manage'), async (req, res) => {
+  try {
+    const mixId = req.params.id
+    const status = assertEnum(req.body.status, 'status', ['published', 'hidden', 'flagged'])
+    const note = assertOptionalString(req.body.note, 'note', { max: 200 })
+    const db = req.app.locals.db
+    const mix = await db.prepare('SELECT id, status FROM dj_mixes WHERE id = ?').get(mixId)
+    if (!mix) return res.status(404).json({ error: 'Mix not found' })
+
+    await db.prepare('UPDATE dj_mixes SET status = ?, moderation_note = ? WHERE id = ?').run(status, note, mixId)
+    await recordAdminAudit(db, req, {
+      action: 'admin_mix_moderated',
+      targetType: 'dj_mix',
+      targetId: mixId,
+      before: { status: mix.status || 'published' },
+      after: { status, note },
+    })
+    return res.json({ success: true, id: mixId, status })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to update mix status' })
+  }
+})
+
+// ── Music Library & Non-Destructive Duplicate Audit ───────────────────────────
+
+router.get('/library/overview', requireAdminAuth, requireAdminPermission('library.read'), async (req, res) => {
+  try {
+    const overview = await buildLibraryOverview(req.app.locals.db)
+    return res.json(overview)
+  } catch (error) {
+    console.error('Admin library overview error:', error)
+    return res.status(500).json({ error: 'Failed to load library overview' })
+  }
+})
+
+router.get('/library/tracks', requireAdminAuth, requireAdminPermission('library.read'), async (req, res) => {
+  try {
+    const overview = await buildLibraryOverview(req.app.locals.db)
+    return res.json({
+      privacyMode: 'aggregate_only',
+      total: overview.totals.totalTracks,
+      overview,
+      tracks: [],
+    })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load aggregate track telemetry' })
+  }
+})
+
+router.get('/library/duplicates', requireAdminAuth, requireAdminPermission('library.read'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const summaryRow = await db
+      .prepare(
+        `SELECT COUNT(*) AS total_groups,
+                SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) AS resolved_groups
+         FROM duplicate_groups`
+      )
+      .get()
+      .catch(() => ({ total_groups: 0, resolved_groups: 0 }))
+    const locRow = await db.prepare('SELECT COUNT(*) AS count FROM duplicate_locations').get().catch(() => ({ count: 0 }))
+    return res.json({
+      totalGroups: Number(summaryRow?.total_groups || 0),
+      resolvedGroups: Number(summaryRow?.resolved_groups || 0),
+      unresolvedGroups: Math.max(0, Number(summaryRow?.total_groups || 0) - Number(summaryRow?.resolved_groups || 0)),
+      totalCopies: Number(locRow?.count || 0),
+      safetyPolicy: 'Non-destructive aggregate metrics only: User folder structures, track titles, and audio paths remain strictly private.',
+    })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load duplicate metrics' })
+  }
+})
+
+// ── Audio Processing & Jobs ───────────────────────────────────────────────────
+
+router.get('/jobs', requireAdminAuth, requireAdminPermission('jobs.read'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const includePaths = req.admin.role === 'super_admin'
+
+    const [audioJobs, migrationJobs, mixAnalyses] = await Promise.all([
+      db.prepare('SELECT id, user_id, job_type, target_label, status, attempts, duration_ms, error_message, created_at, updated_at FROM audio_jobs ORDER BY created_at DESC LIMIT 50').all().catch(() => []),
+      db.prepare('SELECT id, user_id, kind AS job_type, source AS target_label, status, progress, error AS error_message, created_at, completed_at FROM migration_jobs ORDER BY created_at DESC LIMIT 50').all().catch(() => []),
+      db.prepare('SELECT id, user_id, file_name, bpm, key, duration, created_at FROM analysis_results ORDER BY created_at DESC LIMIT 30').all().catch(() => []),
+    ])
+
+    const combined = [
+      ...audioJobs.map((j) => ({ ...j, sourceTable: 'audio_jobs' })),
+      ...migrationJobs.map((j) => ({ ...j, sourceTable: 'migration_jobs' })),
+      ...mixAnalyses.map((a) => ({
+        id: a.id,
+        user_id: a.user_id,
+        job_type: 'mix_analysis',
+        target_label: sanitizeFileNameOnly(a.file_name, includePaths),
+        status: 'completed',
+        duration_ms: a.duration ? Math.round(a.duration * 1000) : null,
+        error_message: null,
+        created_at: a.created_at,
+        sourceTable: 'analysis_results',
+      })),
+    ].sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
+
+    return res.json({
+      jobs: combined.slice(0, 100),
+      summary: {
+        queued: combined.filter((j) => j.status === 'queued' || j.status === 'pending').length,
+        processing: combined.filter((j) => j.status === 'processing' || j.status === 'running').length,
+        completed: combined.filter((j) => j.status === 'completed').length,
+        failed: combined.filter((j) => j.status === 'failed').length,
+      },
+    })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load processing jobs' })
+  }
+})
+
+router.post('/jobs/:id/retry', requireAdminAuth, requireAdminPermission('jobs.manage'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const id = req.params.id
+    const audioJob = await db.prepare('SELECT id, status FROM audio_jobs WHERE id = ?').get(id).catch(() => null)
+    if (audioJob) {
+      await db.prepare("UPDATE audio_jobs SET status = 'queued', attempts = attempts + 1, error_message = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(id)
+    } else {
+      const migJob = await db.prepare('SELECT id, status FROM migration_jobs WHERE id = ?').get(id).catch(() => null)
+      if (!migJob) return res.status(404).json({ error: 'Job not found' })
+      await db.prepare("UPDATE migration_jobs SET status = 'queued', error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(id)
+    }
+    await recordAdminAudit(db, req, { action: 'admin_job_retried', targetType: 'job', targetId: id })
+    return res.json({ success: true, id, status: 'queued' })
+  } catch {
+    return res.status(500).json({ error: 'Failed to retry job' })
+  }
+})
+
+router.post('/jobs/:id/cancel', requireAdminAuth, requireAdminPermission('jobs.manage'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const id = req.params.id
+    const audioJob = await db.prepare('SELECT id FROM audio_jobs WHERE id = ?').get(id).catch(() => null)
+    if (audioJob) {
+      await db.prepare("UPDATE audio_jobs SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(id)
+    } else {
+      const migJob = await db.prepare('SELECT id FROM migration_jobs WHERE id = ?').get(id).catch(() => null)
+      if (!migJob) return res.status(404).json({ error: 'Job not found' })
+      await db.prepare("UPDATE migration_jobs SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(id)
+    }
+    await recordAdminAudit(db, req, { action: 'admin_job_cancelled', targetType: 'job', targetId: id })
+    return res.json({ success: true, id, status: 'cancelled' })
+  } catch {
+    return res.status(500).json({ error: 'Failed to cancel job' })
+  }
+})
+
+// ── Playlists, Crates & Device Compatibility ──────────────────────────────────
+
+router.get('/playlists', requireAdminAuth, requireAdminPermission('content.read'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const [plRow, folderRow, entryRow] = await Promise.all([
+      db.prepare('SELECT COUNT(*) AS count FROM playlists').get(),
+      db.prepare('SELECT COUNT(*) AS count FROM playlist_folders').get().catch(() => ({ count: 0 })),
+      db.prepare('SELECT COUNT(*) AS count FROM playlist_tracks').get().catch(() => ({ count: 0 })),
+    ])
+    const totalPlaylists = Number(plRow?.count || 0)
+    const totalFolders = Number(folderRow?.count || 0)
+    const totalPlaylistEntries = Number(entryRow?.count || 0)
+    return res.json({
+      totals: {
+        totalPlaylists,
+        totalFolders,
+        totalPlaylistEntries,
+        avgTracksPerPlaylist: totalPlaylists > 0 ? Math.round((totalPlaylistEntries / totalPlaylists) * 10) / 10 : 0,
+      },
+    })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load playlist totals' })
+  }
+})
+
+router.get('/devices', requireAdminAuth, requireAdminPermission('devices.read'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const [sourcesByFormat, usbSummary] = await Promise.all([
+      db.prepare('SELECT LOWER(COALESCE(format, \'unknown\')) AS format, COUNT(*) AS count FROM library_sources GROUP BY LOWER(COALESCE(format, \'unknown\')) ORDER BY count DESC').all().catch(() => []),
+      db.prepare(`
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+               SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+               COALESCE(SUM(exported_tracks), 0) AS exported_tracks
+        FROM usb_exports
+      `).get().catch(() => ({ total: 0, completed: 0, failed: 0, exported_tracks: 0 })),
+    ])
+    return res.json({
+      sourcesByFormat,
+      usbExportsSummary: {
+        total: Number(usbSummary?.total || 0),
+        completed: Number(usbSummary?.completed || 0),
+        failed: Number(usbSummary?.failed || 0),
+        exportedTracks: Number(usbSummary?.exported_tracks || 0),
+      },
+      compatibility: VERIFIED_COMPATIBILITY_MATRIX,
+    })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load device summary' })
+  }
+})
+
+// ── Subscriptions & Billing ───────────────────────────────────────────────────
+
+router.get('/billing/overview', requireAdminAuth, requireAdminPermission('billing.read'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const [plans, subCounts, revRow, transactions] = await Promise.all([
+      db.prepare('SELECT * FROM subscription_plans ORDER BY price_cents ASC').all(),
+      db.prepare(`
+        SELECT
+          SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
+          SUM(CASE WHEN status = 'trial' THEN 1 ELSE 0 END) AS trial,
+          SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) AS expired,
+          SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled
+        FROM user_subscriptions
+      `).get(),
+      db.prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN status = 'paid' AND tx_type != 'refund' THEN amount_cents ELSE 0 END), 0) AS gross_cents,
+          COALESCE(SUM(CASE WHEN tx_type = 'refund' THEN amount_cents ELSE 0 END), 0) AS refund_cents,
+          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count
+        FROM billing_transactions
+      `).get(),
+      db.prepare(`
+        SELECT bt.*, u.email AS user_email
+        FROM billing_transactions bt
+        LEFT JOIN users u ON u.id = bt.user_id
+        ORDER BY bt.created_at DESC
+        LIMIT 50
+      `).all(),
+    ])
+    return res.json({
+      plans: plans.map((p) => ({
+        ...p,
+        features: p.features_json ? JSON.parse(p.features_json) : [],
+      })),
+      counts: {
+        active: Number(subCounts?.active || 0),
+        trial: Number(subCounts?.trial || 0),
+        expired: Number(subCounts?.expired || 0),
+        cancelled: Number(subCounts?.cancelled || 0),
+      },
+      revenue: {
+        grossCents: Number(revRow?.gross_cents || 0),
+        refundCents: Number(revRow?.refund_cents || 0),
+        netCents: Number(revRow?.gross_cents || 0) - Number(revRow?.refund_cents || 0),
+        failedPayments: Number(revRow?.failed_count || 0),
+      },
+      transactions,
+    })
+  } catch (error) {
+    console.error('Billing overview error:', error)
+    return res.status(500).json({ error: 'Failed to load billing overview' })
+  }
+})
+
+router.get('/billing/subscriptions', requireAdminAuth, requireAdminPermission('billing.read'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const subscriptions = await db
+      .prepare(
+        `SELECT us.*, sp.name AS plan_name, sp.code AS plan_code, sp.price_cents, u.email AS user_email, u.name AS user_name
+         FROM user_subscriptions us
+         LEFT JOIN subscription_plans sp ON sp.id = us.plan_id
+         LEFT JOIN users u ON u.id = us.user_id
+         ORDER BY us.updated_at DESC
+         LIMIT 100`
+      )
+      .all()
+    return res.json({ subscriptions })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load subscriptions' })
+  }
+})
+
+router.post('/billing/subscriptions', requireAdminAuth, requireAdminPermission('billing.write'), async (req, res) => {
+  try {
+    const userId = req.body.userId
+    assertUUID(userId, 'userId')
+    const planCode = assertString(req.body.planCode, 'planCode', { min: 2, max: 40 })
+    const status = assertEnum(req.body.status || 'active', 'status', ['active', 'trial', 'expired', 'cancelled'])
+    const notes = assertOptionalString(req.body.notes, 'notes', { max: 240 })
+    const amountCents = Number.isFinite(Number(req.body.amountCents)) ? Math.round(Number(req.body.amountCents)) : null
+    const txType = assertEnum(req.body.txType || 'adjustment', 'txType', ['charge', 'adjustment', 'refund'])
+
+    const db = req.app.locals.db
+    const user = await db.prepare('SELECT id, email, subscription_tier FROM users WHERE id = ?').get(userId)
+    if (!user) return res.status(404).json({ error: 'User not found' })
+
+    const plan = await db.prepare('SELECT * FROM subscription_plans WHERE code = ?').get(planCode)
+    if (!plan) return res.status(404).json({ error: 'Subscription plan not found' })
+
+    const subId = uuidv4()
+    const expiresAt = status === 'active'
+      ? new Date(Date.now() + (plan.billing_interval === 'year' ? 365 : 30) * 86400000).toISOString()
+      : null
+
+    await db
+      .prepare("UPDATE user_subscriptions SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND status = 'active'")
+      .run(userId)
+
+    await db
+      .prepare(
+        `INSERT INTO user_subscriptions (id, user_id, plan_id, status, billing_cycle, expires_at, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(subId, userId, plan.id, status, plan.billing_interval, expiresAt, notes)
+
+    await db
+      .prepare('UPDATE users SET subscription_tier = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(status === 'active' || status === 'trial' ? plan.code : 'free', userId)
+
+    const recordedAmount = amountCents !== null ? amountCents : plan.price_cents
+    if (recordedAmount > 0 || txType === 'refund') {
+      await db
+        .prepare(
+          `INSERT INTO billing_transactions (id, user_id, subscription_id, amount_cents, currency, tx_type, status, reference, recorded_by_admin_id, notes)
+           VALUES (?, ?, ?, ?, 'USD', ?, 'paid', ?, ?, ?)`
+        )
+        .run(uuidv4(), userId, subId, Math.abs(recordedAmount), txType, `ADM-${subId.slice(0, 8).toUpperCase()}`, req.admin.id, notes)
+    }
+
+    await recordAdminAudit(db, req, {
+      action: 'admin_subscription_updated',
+      targetType: 'subscription',
+      targetId: subId,
+      before: { subscriptionTier: user.subscription_tier },
+      after: { userId, planCode, status, amountCents: recordedAmount, txType, notes },
+    })
+
+    return res.status(201).json({ success: true, subscriptionId: subId, planCode, status })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    console.error('Update subscription error:', error)
+    return res.status(500).json({ error: 'Failed to update subscription' })
+  }
+})
+
+// ── Storage & Cloud ───────────────────────────────────────────────────────────
+
+router.get('/storage', requireAdminAuth, requireAdminPermission('storage.read'), async (req, res) => {
+  try {
+    const overview = await buildStorageOverview(req.app.locals.db, req.app.locals.runtime)
+    return res.json(overview)
+  } catch (error) {
+    console.error('Admin storage error:', error)
+    return res.status(500).json({ error: 'Failed to load storage telemetry' })
+  }
+})
+
+// ── Notifications & Support Queue ─────────────────────────────────────────────
+
+router.get('/announcements', requireAdminAuth, requireAdminPermission('notifications.read'), async (req, res) => {
+  try {
+    const rows = await req.app.locals.db
+      .prepare('SELECT * FROM platform_announcements ORDER BY created_at DESC LIMIT 50')
+      .all()
+    return res.json({ announcements: rows })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load announcements' })
+  }
+})
+
+router.post('/announcements', requireAdminAuth, requireAdminPermission('notifications.write'), async (req, res) => {
+  try {
+    const title = assertString(req.body.title, 'title', { min: 2, max: 120 })
+    const body = assertString(req.body.body, 'body', { min: 2, max: 1000 })
+    const level = assertEnum(req.body.level || 'info', 'level', ['info', 'warning', 'feature', 'maintenance'])
+    const targetSegment = assertEnum(req.body.targetSegment || 'all', 'targetSegment', ['all', 'free', 'pro', 'verified_djs'])
+    const db = req.app.locals.db
+    const id = uuidv4()
+
+    await db
+      .prepare(
+        `INSERT INTO platform_announcements (id, title, body, level, target_segment, is_active, created_by)
+         VALUES (?, ?, ?, ?, ?, 1, ?)`
+      )
+      .run(id, title, body, level, targetSegment, req.admin.email || req.admin.id)
+
+    await recordAdminAudit(db, req, {
+      action: 'admin_announcement_created',
+      targetType: 'announcement',
+      targetId: id,
+      after: { title, level, targetSegment },
+    })
+
+    return res.status(201).json({ success: true, id })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to create announcement' })
+  }
+})
+
+router.patch('/announcements/:id', requireAdminAuth, requireAdminPermission('notifications.write'), async (req, res) => {
+  try {
+    const id = req.params.id
+    const isActive = Boolean(req.body.isActive)
+    const db = req.app.locals.db
+    await db.prepare('UPDATE platform_announcements SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(isActive ? 1 : 0, id)
+    await recordAdminAudit(db, req, { action: 'admin_announcement_toggled', targetType: 'announcement', targetId: id, after: { isActive } })
+    return res.json({ success: true, id, isActive })
+  } catch {
+    return res.status(500).json({ error: 'Failed to update announcement' })
+  }
+})
+
+router.get('/tickets', requireAdminAuth, requireAdminPermission('support.read'), async (req, res) => {
+  try {
+    const rows = await req.app.locals.db
+      .prepare(
+        `SELECT st.*, u.email AS user_email, u.name AS user_name
+         FROM support_tickets st
+         LEFT JOIN users u ON u.id = st.user_id
+         ORDER BY CASE WHEN st.status = 'open' THEN 0 WHEN st.status = 'in_progress' THEN 1 ELSE 2 END, st.created_at DESC
+         LIMIT 100`
+      )
+      .all()
+      .catch(() => [])
+    return res.json({ tickets: rows })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load support tickets' })
+  }
+})
+
+router.patch('/tickets/:id', requireAdminAuth, requireAdminPermission('support.write'), async (req, res) => {
+  try {
+    const id = req.params.id
+    const status = assertEnum(req.body.status || 'in_progress', 'status', ['open', 'in_progress', 'resolved', 'closed'])
+    const priority = assertEnum(req.body.priority || 'normal', 'priority', ['low', 'normal', 'high', 'urgent'])
+    const adminNotes = assertOptionalString(req.body.adminNotes, 'adminNotes', { max: 1000 })
+    const db = req.app.locals.db
+
+    const ticket = await db.prepare('SELECT id, status FROM support_tickets WHERE id = ?').get(id)
+    if (!ticket) return res.status(404).json({ error: 'Support ticket not found' })
+
+    await db
+      .prepare('UPDATE support_tickets SET status = ?, priority = ?, admin_notes = COALESCE(?, admin_notes), assigned_admin_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(status, priority, adminNotes, req.admin.id, id)
+
+    await recordAdminAudit(db, req, {
+      action: 'admin_ticket_updated',
+      targetType: 'support_ticket',
+      targetId: id,
+      before: { status: ticket.status },
+      after: { status, priority },
+    })
+    return res.json({ success: true, id, status, priority })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to update ticket' })
+  }
+})
+
+// ── Admin Team Management, System Settings & Audit Logs ───────────────────────
+
+router.get('/team', requireAdminAuth, requireAdminPermission('team.read'), async (req, res) => {
+  try {
+    const admins = await req.app.locals.db
+      .prepare('SELECT id, email, name, role, account_status, two_factor_enabled, last_login_at, last_login_ip, created_at FROM admin_users ORDER BY created_at ASC')
+      .all()
+    return res.json({
+      admins: admins.map((a) => ({
+        ...a,
+        roleLabel: ADMIN_ROLE_LABELS[a.role] || a.role,
+        twoFactorEnabled: Boolean(a.two_factor_enabled),
+      })),
+    })
+  } catch {
+    return res.status(500).json({ error: 'Failed to load admin team' })
+  }
+})
+
+router.post('/team', requireAdminAuth, requireAdminPermission('team.write'), async (req, res) => {
+  try {
+    const email = assertEmail(req.body.email)
+    const name = assertString(req.body.name, 'name', { min: 2, max: 80 })
+    const role = assertEnum(req.body.role || 'support', 'role', ADMIN_ROLES)
+    const password = assertString(req.body.password, 'password', { min: 8, max: 128 })
+    const db = req.app.locals.db
+
+    const existing = await db.prepare('SELECT id FROM admin_users WHERE email = ?').get(email)
+    if (existing) return res.status(409).json({ error: 'An administrator with this email already exists' })
+
+    const id = uuidv4()
+    const hash = await bcrypt.hash(password, 12)
+    const secretHex = crypto.randomBytes(20).toString('hex')
+
+    await db
+      .prepare(
+        `INSERT INTO admin_users (id, email, password, name, role, account_status, two_factor_secret, two_factor_enabled)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, 0)`
+      )
+      .run(id, email, hash, name, role, secretHex)
+
+    await recordAdminAudit(db, req, {
+      action: 'admin_team_member_created',
+      targetType: 'admin_user',
+      targetId: id,
+      after: { email, name, role },
+    })
+
+    return res.status(201).json({ success: true, id, email, name, role })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to create administrator' })
+  }
+})
+
+router.patch('/team/:id', requireAdminAuth, requireAdminPermission('team.write'), async (req, res) => {
+  try {
+    const id = req.params.id
+    assertUUID(id, 'id')
+    if (id === req.admin.id && req.body.accountStatus === 'suspended') {
+      return res.status(400).json({ error: 'You cannot suspend your own active super-admin session' })
+    }
+    const db = req.app.locals.db
+    const target = await db.prepare('SELECT id, role, account_status FROM admin_users WHERE id = ?').get(id)
+    if (!target) return res.status(404).json({ error: 'Administrator not found' })
+
+    const nextRole = req.body.role ? assertEnum(req.body.role, 'role', ADMIN_ROLES) : target.role
+    const nextStatus = req.body.accountStatus ? assertEnum(req.body.accountStatus, 'accountStatus', ['active', 'suspended']) : target.account_status
+
+    await db
+      .prepare('UPDATE admin_users SET role = ?, account_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(nextRole, nextStatus, id)
+
+    await recordAdminAudit(db, req, {
+      action: 'admin_team_member_updated',
+      targetType: 'admin_user',
+      targetId: id,
+      before: { role: target.role, accountStatus: target.account_status },
+      after: { role: nextRole, accountStatus: nextStatus },
+    })
+    return res.json({ success: true, id, role: nextRole, accountStatus: nextStatus })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to update administrator' })
   }
 })
 
@@ -1000,8 +1448,7 @@ router.get('/settings', requireAdminAuth, requireAdminPermission('settings.read'
   try {
     const { settings } = await ensureSystemSettings(req.app.locals.db)
     return res.json({ settings })
-  } catch (error) {
-    console.error('Admin settings error:', error)
+  } catch {
     return res.status(500).json({ error: 'Failed to load system settings' })
   }
 })
@@ -1013,23 +1460,53 @@ router.put('/settings', requireAdminAuth, requireAdminPermission('settings.write
     const nextSettings = normalizeSystemSettings(req.body, existing.settings)
 
     await db
-      .prepare(
-        `UPDATE admin_system_settings
-         SET settings = ?,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?`
-      )
+      .prepare('UPDATE admin_system_settings SET settings = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
       .run(JSON.stringify(nextSettings), existing.id)
 
-    logSecurityEvent('admin_settings_updated', { adminId: req.admin.id, role: req.admin.role }, req)
+    await recordAdminAudit(db, req, {
+      action: 'admin_settings_updated',
+      targetType: 'system_settings',
+      targetId: existing.id,
+      before: existing.settings,
+      after: nextSettings,
+    })
+
+    return res.json({ success: true, settings: nextSettings })
+  } catch {
+    return res.status(500).json({ error: 'Failed to save system settings' })
+  }
+})
+
+router.get('/audit-logs', requireAdminAuth, requireAdminPermission('audit.read'), async (req, res) => {
+  try {
+    const db = req.app.locals.db
+    const search = assertOptionalString(req.query.search, 'search', { max: 80 })
+    const page = Math.max(1, Number(req.query.page || 1))
+    const limit = Math.min(100, Math.max(10, Number(req.query.limit || 30)))
+    const offset = (page - 1) * limit
+
+    const where = ['1=1']
+    const params = []
+    if (search) {
+      const like = `%${search.toLowerCase()}%`
+      where.push("(lower(COALESCE(admin_email, '')) LIKE ? OR lower(action) LIKE ? OR lower(COALESCE(target_id, '')) LIKE ?)")
+      params.push(like, like, like)
+    }
+
+    const totalRow = await db.prepare(`SELECT COUNT(*) AS count FROM admin_audit_logs WHERE ${where.join(' AND ')}`).get(...params)
+    const logs = await db
+      .prepare(`SELECT * FROM admin_audit_logs WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset)
 
     return res.json({
-      success: true,
-      settings: nextSettings,
+      total: Number(totalRow?.count || 0),
+      page,
+      limit,
+      logs,
     })
   } catch (error) {
-    console.error('Update admin settings error:', error)
-    return res.status(500).json({ error: 'Failed to save system settings' })
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    return res.status(500).json({ error: 'Failed to load audit logs' })
   }
 })
 

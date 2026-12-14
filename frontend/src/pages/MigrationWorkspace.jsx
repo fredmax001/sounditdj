@@ -160,7 +160,9 @@ export default function MigrationWorkspace() {
           setImporting(false)
           loadHistory()
         }
-      } catch {}
+      } catch {
+        // Ignore transient polling failures
+      }
     }, 1200)
     return () => clearInterval(t)
   }, [importJob?.id, importJob?.status])
@@ -176,7 +178,9 @@ export default function MigrationWorkspace() {
           loadHistory()
           loadDevices()
         }
-      } catch {}
+      } catch {
+        // Ignore transient polling failures
+      }
     }, 1200)
     return () => clearInterval(t)
   }, [exportJob?.id, exportJob?.status])

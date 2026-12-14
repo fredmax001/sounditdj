@@ -1,10 +1,11 @@
+import './lib/loadEnv.js'
 import express from 'express'
 import bcrypt from 'bcryptjs'
 import cors from 'cors'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import fs from 'fs-extra'
-import sqlite3 from 'sqlite3'
+import { createRequire } from 'module'
 import { v4 as uuidv4 } from 'uuid'
 
 import adminRoutes from './routes/admin.js'
@@ -23,7 +24,13 @@ import agentRoutes from './routes/agent.js'
 import mixesRoutes from './routes/mixes.js'
 import transferRoutes from './routes/transfer.js'
 import mediaRoutes from './routes/media.js'
+import duplicateRoutes from './routes/duplicates.js'
+import syncRoutes from './routes/sync.js'
+import telemetryRoutes from './routes/telemetry.js'
+import billingRoutes from './routes/billing.js'
 import { ensureMigrationSchema } from './library/db.js'
+import { ensureAdminSchema } from './lib/adminSchema.js'
+import { requireActiveSubscription } from './lib/entitlements.js'
 
 import { authenticateToken } from './security/auth.js'
 import { enforceHttps, secureHeaders } from './security/hardening.js'
@@ -38,15 +45,6 @@ import {
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
-const envPath = path.resolve(__dirname, '../.env')
-
-try {
-  process.loadEnvFile(envPath)
-} catch (error) {
-  if (error?.code !== 'ENOENT') {
-    console.warn(`Failed to load environment file at ${envPath}:`, error.message)
-  }
-}
 
 const app = express()
 const PORT = process.env.PORT || 3001
@@ -63,17 +61,17 @@ function normalizeOrigin(origin = '') {
 }
 
 function getSameOriginFromRequest(req) {
-  const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+  const requestHost = String(req.headers.host || '')
     .split(',')[0]
     .trim()
-  if (!forwardedHost) {
+  if (!requestHost) {
     return null
   }
 
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
     .split(',')[0]
     .trim()
-  return normalizeOrigin(`${forwardedProto}://${forwardedHost}`)
+  return normalizeOrigin(`${proto}://${requestHost}`)
 }
 
 const configuredCorsOrigins = (
@@ -118,51 +116,100 @@ const tempDir = path.join(__dirname, '../temp')
 fs.ensureDirSync(uploadsDir)
 fs.ensureDirSync(tempDir)
 
-app.use('/uploads', express.static(uploadsDir))
+// Protect private uploaded media behind authentication (supports Bearer or ?token=)
+app.use('/uploads', authenticateToken, express.static(uploadsDir))
 
-const dbPath = path.join(__dirname, '../database/ricks.db')
+// Serve packaged desktop installers safely via allowlisted extensions
+const installerDistDir = path.resolve(__dirname, '../../electron/dist')
+app.get('/downloads/:filename', async (req, res) => {
+  const safeName = path.basename(String(req.params.filename || ''))
+  if (!safeName || !/\.(dmg|exe|AppImage|zip)$/i.test(safeName)) {
+    return res.status(400).json({ error: 'Invalid installer file' })
+  }
+  const fullPath = path.join(installerDistDir, safeName)
+  if (!(await fs.pathExists(fullPath))) {
+    return res.status(404).json({ error: 'Installer not found' })
+  }
+  return res.download(fullPath, safeName)
+})
+
+const dbPath = process.env.SOUNDIT_DB_PATH
+  ? path.resolve(process.env.SOUNDIT_DB_PATH)
+  : path.join(__dirname, '../database/ricks.db')
 fs.ensureDirSync(path.dirname(dbPath))
 
-const db = new sqlite3.Database(dbPath)
+const require = createRequire(import.meta.url)
 
-const dbWrapper = {
-  prepare(sql) {
+function openDatabaseWrapper(targetPath) {
+  try {
+    const sqlite3 = require('sqlite3')
+    const db = new sqlite3.Database(targetPath)
     return {
-      get(...params) {
-        return new Promise((resolve, reject) => {
-          db.get(sql, params, (err, row) => {
-            if (err) reject(err)
-            else resolve(row)
-          })
-        })
+      prepare(sql) {
+        return {
+          get(...params) {
+            return new Promise((resolve, reject) => {
+              db.get(sql, params, (err, row) => {
+                if (err) reject(err)
+                else resolve(row)
+              })
+            })
+          },
+          run(...params) {
+            return new Promise((resolve, reject) => {
+              db.run(sql, params, function onRun(err) {
+                if (err) reject(err)
+                else resolve({ lastID: this.lastID, changes: this.changes })
+              })
+            })
+          },
+          all(...params) {
+            return new Promise((resolve, reject) => {
+              db.all(sql, params, (err, rows) => {
+                if (err) reject(err)
+                else resolve(rows)
+              })
+            })
+          },
+        }
       },
-      run(...params) {
+      exec(sql) {
         return new Promise((resolve, reject) => {
-          db.run(sql, params, function onRun(err) {
+          db.exec(sql, (err) => {
             if (err) reject(err)
-            else resolve({ lastID: this.lastID, changes: this.changes })
-          })
-        })
-      },
-      all(...params) {
-        return new Promise((resolve, reject) => {
-          db.all(sql, params, (err, rows) => {
-            if (err) reject(err)
-            else resolve(rows)
+            else resolve()
           })
         })
       },
     }
-  },
-  exec(sql) {
-    return new Promise((resolve, reject) => {
-      db.exec(sql, (err) => {
-        if (err) reject(err)
-        else resolve()
-      })
-    })
-  },
+  } catch (err) {
+    // Fallback to Node 22 built-in node:sqlite when native sqlite3 addon has an arch mismatch
+    const { DatabaseSync } = require('node:sqlite')
+    const syncDb = new DatabaseSync(targetPath)
+    const sanitize = (params) => params.map((p) => (p === undefined ? null : p))
+    return {
+      prepare(sql) {
+        return {
+          async get(...params) {
+            return syncDb.prepare(sql).get(...sanitize(params))
+          },
+          async run(...params) {
+            const res = syncDb.prepare(sql).run(...sanitize(params))
+            return { lastID: Number(res.lastInsertRowid || 0), changes: res.changes || 0 }
+          },
+          async all(...params) {
+            return syncDb.prepare(sql).all(...sanitize(params))
+          },
+        }
+      },
+      async exec(sql) {
+        syncDb.exec(sql)
+      },
+    }
+  }
 }
+
+const dbWrapper = openDatabaseWrapper(dbPath)
 
 async function getTableColumns(tableName) {
   const rows = await dbWrapper.prepare(`PRAGMA table_info(${tableName})`).all()
@@ -177,17 +224,30 @@ async function ensureColumn(tableName, columnName, definition) {
 }
 
 async function ensureDefaultAdmin() {
-  const existingAdmin = await dbWrapper.prepare('SELECT id FROM admin_users LIMIT 1').get()
-  if (existingAdmin) {
-    return
-  }
-
   const isProduction = process.env.NODE_ENV === 'production'
-  const defaultEmail = process.env.ADMIN_EMAIL || (isProduction ? null : 'admin@sounditdj.com')
+  const defaultEmail = (process.env.ADMIN_EMAIL || (isProduction ? '' : 'admin@sounditdj.com')).trim().toLowerCase()
   const defaultPassword = process.env.ADMIN_PASSWORD || (isProduction ? null : 'Admin12345!')
   const defaultName = process.env.ADMIN_NAME || 'Sound It DJ Super Admin'
   const defaultRole = process.env.ADMIN_ROLE || 'super_admin'
   const defaultTotpSecret = process.env.ADMIN_TOTP_SECRET || (isProduction ? null : '3132333435363738393031323334353637383930')
+
+  const existingAdmin = defaultEmail
+    ? await dbWrapper.prepare('SELECT id, password FROM admin_users WHERE email = ?').get(defaultEmail)
+    : await dbWrapper.prepare('SELECT id, password FROM admin_users LIMIT 1').get()
+
+  if (existingAdmin) {
+    if (defaultPassword && defaultEmail) {
+      const matches = await bcrypt.compare(defaultPassword, existingAdmin.password).catch(() => false)
+      if (!matches) {
+        const nextHash = await bcrypt.hash(defaultPassword, 12)
+        await dbWrapper
+          .prepare('UPDATE admin_users SET password = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+          .run(nextHash, existingAdmin.id)
+        console.log(`Synchronized seeded admin credentials for ${defaultEmail}`)
+      }
+    }
+    return
+  }
 
   if (!defaultEmail || !defaultPassword || !defaultTotpSecret) {
     console.warn('No admin seed credentials found. Set ADMIN_EMAIL, ADMIN_PASSWORD, and ADMIN_TOTP_SECRET to create one.')
@@ -198,10 +258,10 @@ async function ensureDefaultAdmin() {
 
   await dbWrapper
     .prepare(
-      `INSERT INTO admin_users (id, email, password, name, role, account_status, two_factor_secret)
-       VALUES (?, ?, ?, ?, ?, 'active', ?)`
+      `INSERT INTO admin_users (id, email, password, name, role, account_status, two_factor_secret, two_factor_enabled)
+       VALUES (?, ?, ?, ?, ?, 'active', ?, 0)`
     )
-    .run(uuidv4(), defaultEmail.toLowerCase(), hashedPassword, defaultName, defaultRole, defaultTotpSecret)
+    .run(uuidv4(), defaultEmail, hashedPassword, defaultName, defaultRole, defaultTotpSecret)
 
   console.log(`Seeded default admin account for ${defaultEmail}`)
 }
@@ -244,6 +304,12 @@ async function ensureDefaultAdminSettings() {
 }
 
 async function initDatabase() {
+  await dbWrapper.exec('PRAGMA foreign_keys = ON')
+  await dbWrapper.exec('PRAGMA journal_mode = WAL')
+  await dbWrapper.exec('PRAGMA synchronous = NORMAL')
+  await dbWrapper.exec('PRAGMA cache_size = -64000')
+  await dbWrapper.exec('PRAGMA temp_store = MEMORY')
+
   await dbWrapper.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -398,16 +464,33 @@ async function initDatabase() {
   await ensureColumn('users', 'country', 'TEXT')
   await ensureColumn('users', 'account_status', "TEXT DEFAULT 'active'")
   await ensureColumn('users', 'is_verified', 'INTEGER DEFAULT 0')
+  await ensureColumn('users', 'email_verified', 'INTEGER DEFAULT 0')
+  await ensureColumn('users', 'verification_token', 'TEXT')
+  await ensureColumn('users', 'verification_expires_at', 'DATETIME')
+  await ensureColumn('users', 'welcome_email_sent', 'INTEGER DEFAULT 0')
   await ensureColumn('users', 'verified_at', 'DATETIME')
   await ensureColumn('users', 'last_login_ip', 'TEXT')
   await ensureColumn('users', 'last_login_at', 'DATETIME')
   await ensureColumn('users', 'suspended_at', 'DATETIME')
   await ensureColumn('users', 'suspended_reason', 'TEXT')
+  // Backfill legacy pre-verification accounts that have no pending token
+  await dbWrapper.exec('UPDATE users SET email_verified = 1 WHERE email_verified = 0 AND verification_token IS NULL')
 
   // Mixo-style track columns
   await ensureColumn('tracks', 'tags', 'TEXT')
   await ensureColumn('tracks', 'genre', 'TEXT')
   await ensureColumn('tracks', 'rating', 'INTEGER DEFAULT 0')
+  await ensureColumn('tracks', 'waveform_data', 'TEXT')
+  await ensureColumn('tracks', 'analyzed_at', 'DATETIME')
+  await ensureColumn('tracks', 'energy', 'REAL')
+  await ensureColumn('tracks', 'loudness', 'REAL')
+  await ensureColumn('tracks', 'intro_end', 'REAL')
+  await ensureColumn('tracks', 'outro_start', 'REAL')
+  await ensureColumn('tracks', 'silence_ranges', 'TEXT')
+  await ensureColumn('tracks', 'structure', 'TEXT')
+  await ensureColumn('tracks', 'file_hash', 'TEXT')
+  await ensureColumn('tracks', 'last_played_at', 'DATETIME')
+  await ensureColumn('tracks', 'is_favorite', 'INTEGER DEFAULT 0')
 
   // Mixo-style playlist folders
   await ensureColumn('playlists', 'folder_id', 'TEXT')
@@ -437,11 +520,17 @@ async function initDatabase() {
   `)
 
   await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_tracks_user_id ON tracks(user_id)')
+  await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_tracks_user_created ON tracks(user_id, created_at DESC)')
   await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_playlists_user_id ON playlists(user_id)')
+  await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_playlists_folder_id ON playlists(folder_id)')
+  await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_playlist_tracks_track ON playlist_tracks(track_id)')
+  await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_cue_points_track_id ON cue_points(track_id)')
+  await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_cue_points_user_id ON cue_points(user_id)')
   await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_analysis_user_id ON analysis_results(user_id)')
   await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_users_account_status ON users(account_status)')
   await dbWrapper.exec('CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users(email)')
 
+  await ensureAdminSchema(dbWrapper)
   await ensureDefaultAdmin()
   await ensureDefaultAdminSettings()
 
@@ -456,33 +545,72 @@ app.locals.runtime = {
   startedAt: Date.now(),
 }
 
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
+app.get('/api/health', async (req, res) => {
+  let dbHealthy = false
+  let maintenanceMode = false
+  try {
+    await dbWrapper.prepare('SELECT 1 AS ok').get()
+    dbHealthy = true
+    const sysRow = await dbWrapper.prepare('SELECT settings FROM admin_system_settings LIMIT 1').get()
+    if (sysRow?.settings) {
+      const parsed = JSON.parse(sysRow.settings)
+      maintenanceMode = parsed?.platform?.maintenanceMode === true
+    }
+  } catch {
+    dbHealthy = false
+  }
+  res.status(dbHealthy ? 200 : 503).json({
+    status: dbHealthy ? (maintenanceMode ? 'maintenance' : 'ok') : 'degraded',
+    database: dbHealthy ? 'ok' : 'error',
+    maintenanceMode,
+    uptimeSeconds: Math.floor((Date.now() - app.locals.runtime.startedAt) / 1000),
     timestamp: new Date().toISOString(),
     rateLimit: getRateLimitStatus(),
   })
 })
 
+// Enforce admin platform maintenance mode on non-admin/non-auth API routes
+app.use('/api', async (req, res, next) => {
+  if (req.path === '/health' || req.path.startsWith('/auth') || req.path.startsWith('/admin')) {
+    return next()
+  }
+  try {
+    const sysRow = await dbWrapper.prepare('SELECT settings FROM admin_system_settings LIMIT 1').get()
+    if (sysRow?.settings) {
+      const parsed = JSON.parse(sysRow.settings)
+      if (parsed?.platform?.maintenanceMode === true) {
+        return res.status(503).json({ error: 'Platform is temporarily in maintenance mode' })
+      }
+    }
+  } catch {
+    // non-fatal if table not initialized yet
+  }
+  return next()
+})
+
 app.use('/api', globalRateLimiter)
+app.use('/api/telemetry', telemetryRoutes)
 app.use('/api/auth', authRateLimiter, authRoutes)
+app.use('/api/billing', billingRoutes)
 app.use('/api/admin', adminRoutes)
 
 // All non-auth API routes require JWT auth.
 app.use('/api/library', authenticateToken, uploadRateLimiter, libraryRoutes)
 app.use('/api/playlist', authenticateToken, playlistRoutes)
-app.use('/api/analyze', authenticateToken, uploadRateLimiter, analyzeRoutes)
-app.use('/api/convert', authenticateToken, uploadRateLimiter, convertRoutes)
-app.use('/api/visualize', authenticateToken, uploadRateLimiter, visualizeRoutes)
+app.use('/api/analyze', authenticateToken, requireActiveSubscription, uploadRateLimiter, analyzeRoutes)
+app.use('/api/convert', authenticateToken, requireActiveSubscription, uploadRateLimiter, convertRoutes)
+app.use('/api/visualize', authenticateToken, requireActiveSubscription, uploadRateLimiter, visualizeRoutes)
 app.use('/api/usb', authenticateToken, usbRoutes)
-app.use('/api/export', authenticateToken, exportRoutes)
+app.use('/api/export', authenticateToken, requireActiveSubscription, exportRoutes)
 app.use('/api/import', authenticateToken, uploadRateLimiter, importRoutes)
 app.use('/api/integration', authenticateToken, integrationRateLimiter, integrationRoutes)
 app.use('/api/settings', authenticateToken, settingsRoutes)
-app.use('/api/agent', authenticateToken, agentRoutes)
-app.use('/api/mixes', authenticateToken, uploadRateLimiter, mixesRoutes)
+app.use('/api/agent', authenticateToken, requireActiveSubscription, agentRoutes)
+app.use('/api/mixes', authenticateToken, requireActiveSubscription, uploadRateLimiter, mixesRoutes)
 app.use('/api/transfer', authenticateToken, transferRoutes)
 app.use('/api/media', authenticateToken, mediaRoutes)
+app.use('/api/duplicates', authenticateToken, requireActiveSubscription, duplicateRoutes)
+app.use('/api/sync', authenticateToken, syncRoutes)
 
 app.use((err, req, res, next) => {
   console.error('Error:', err)
@@ -522,21 +650,29 @@ if (distPath) {
   })
 }
 
-initDatabase()
-  .then(async () => {
-    await ensureMigrationSchema(dbWrapper)
-    const logPaths = getLogPaths()
-    app.listen(PORT, () => {
-      console.log(`RICKS DJ Backend running on port ${PORT}`)
-      console.log(`Uploads directory: ${uploadsDir}`)
-      console.log(`Database: ${dbPath}`)
-      console.log(`Security log: ${logPaths.securityLogPath}`)
-      console.log(`Audit log: ${logPaths.auditLogPath}`)
+export async function bootstrapDatabase() {
+  await initDatabase()
+  await ensureMigrationSchema(dbWrapper)
+  await syncRoutes.ensureSchema(dbWrapper)
+  return dbWrapper
+}
+
+if (process.env.SOUNDIT_NO_LISTEN !== '1') {
+  bootstrapDatabase()
+    .then(() => {
+      const logPaths = getLogPaths()
+      app.listen(PORT, () => {
+        console.log(`Sound It DJ Backend running on port ${PORT}`)
+        console.log(`Uploads directory: ${uploadsDir}`)
+        console.log(`Database: ${dbPath}`)
+        console.log(`Security log: ${logPaths.securityLogPath}`)
+        console.log(`Audit log: ${logPaths.auditLogPath}`)
+      })
     })
-  })
-  .catch((err) => {
-    console.error('Failed to initialize database:', err)
-    process.exit(1)
-  })
+    .catch((err) => {
+      console.error('Failed to initialize database:', err)
+      process.exit(1)
+    })
+}
 
 export default app

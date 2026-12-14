@@ -246,9 +246,12 @@ export function parseTraktorNml(content) {
     const info = entry.INFO || {}
     const tempo = entry.TEMPO || {}
     const album = entry.ALBUM || {}
-    const dir = safeDecode(location?.['@_DIR'] || '')
+    const rawDir = safeDecode(location?.['@_DIR'] || '')
+    const normalizedDir = rawDir.replace(/\/:/g, '/')
+    const volume = safeDecode(location?.['@_VOLUME'] || '')
     const file = safeDecode(location?.['@_FILE'] || '')
-    const filePath = dir && file ? path.posix.join(dir, file) : file
+    const filePath = normalizedDir && file ? path.posix.join(normalizedDir, file) : file
+    const traktorPrimaryKey = `${volume}${rawDir}${file}`
     const track = createTrack({
       sourceId: entry?.['@_TITLE'] ? `${entry['@_TITLE']}-${library.tracks.length}` : `traktor-${library.tracks.length + 1}`,
       title: entry?.['@_TITLE'] || (file ? basename(file) : null),
@@ -262,22 +265,28 @@ export function parseTraktorNml(content) {
       path: filePath || null,
       filename: file || null,
       rating: info?.['@_RATING'] ? Math.round(Number(info['@_RATING']) / 51) : null,
-      sourceMeta: { key: entry?.['@_TITLE'] || null, location },
+      sourceMeta: { key: traktorPrimaryKey || entry?.['@_TITLE'] || null, location },
     })
     const cueEntries = Array.isArray(entry.CUE_V2) ? entry.CUE_V2 : [entry.CUE_V2].filter(Boolean)
+    let gridAnchor = null
     for (const cue of cueEntries) {
-      const start = Number(cue?.['@_START'])
-      if (!Number.isFinite(start)) continue
+      const startMs = Number(cue?.['@_START'])
+      if (!Number.isFinite(startMs)) continue
+      const start = startMs / 1000
+      const lenMs = Number(cue?.['@_LEN'])
+      const len = Number.isFinite(lenMs) && lenMs > 0 ? lenMs / 1000 : 1
       const type = Number(cue?.['@_TYPE'] ?? 0)
       const hotcue = Number(cue?.['@_HOTCUE'] ?? -1)
       const name = cue?.['@_NAME'] || null
-      if (type === 4) {
+      if (type === 5) {
         track.loops.push(createLoop({
           slot: hotcue >= 0 ? hotcue + 1 : null,
           name,
           start,
-          end: start + (Number(cue?.['@_LEN']) || 1),
+          end: start + len,
         }))
+      } else if (type === 4) {
+        if (gridAnchor === null) gridAnchor = start
       } else {
         track.cues.push(createCue({
           kind: hotcue >= 0 ? CUE_KINDS.HOT : CUE_KINDS.MEMORY,
@@ -287,9 +296,11 @@ export function parseTraktorNml(content) {
         }))
       }
     }
-    if (track.bpm) track.beatgrid = createBeatgrid({ bpm: track.bpm, anchor: Number(tempo?.['@_BPM_QUALITY'] ? 0 : 0) })
+    if (track.bpm) track.beatgrid = createBeatgrid({ bpm: track.bpm, anchor: gridAnchor ?? 0 })
     library.tracks.push(track)
-    trackByKey.set(entry?.['@_TITLE'] || filePath, track.sourceId)
+    if (traktorPrimaryKey) trackByKey.set(traktorPrimaryKey, track.sourceId)
+    if (filePath && !trackByKey.has(filePath)) trackByKey.set(filePath, track.sourceId)
+    if (entry?.['@_TITLE'] && !trackByKey.has(entry['@_TITLE'])) trackByKey.set(entry['@_TITLE'], track.sourceId)
   }
 
   const rootNodes = Array.isArray(nml.PLAYLISTS?.NODE) ? nml.PLAYLISTS.NODE : [nml.PLAYLISTS?.NODE].filter(Boolean)
@@ -311,25 +322,33 @@ function walkTraktorPlaylist(node, library, trackByKey, parentId) {
   const nodes = Array.isArray(node) ? node : [node]
   for (const item of nodes) {
     if (!item) continue
-    const type = item?.['@_TYPE']
-    const sourceId = `traktor-playlist-${library.playlists.length + 1}`
+    const type = String(item?.['@_TYPE'] || '').toLowerCase()
+    const name = item?.['@_NAME'] || (type === 'folder' ? 'Folder' : 'Playlist')
+    const childNodes = item.SUBNODES?.NODE || item.NODE
     if (type === 'folder') {
+      if (name === '$ROOT' && parentId === null) {
+        if (childNodes) walkTraktorPlaylist(childNodes, library, trackByKey, null)
+        continue
+      }
+      const sourceId = `traktor-playlist-${library.playlists.length + 1}`
       library.playlists.push(createPlaylist({
         sourceId,
-        name: item?.['@_NAME'] || 'Folder',
+        name,
         parentId,
         isFolder: true,
       }))
-      walkTraktorPlaylist(item.NODE, library, trackByKey, sourceId)
+      if (childNodes) walkTraktorPlaylist(childNodes, library, trackByKey, sourceId)
       continue
     }
-    const keys = (Array.isArray(item.ENTRY) ? item.ENTRY : [item.ENTRY].filter(Boolean))
+    const sourceId = `traktor-playlist-${library.playlists.length + 1}`
+    const rawEntries = item.PLAYLIST?.ENTRY ?? item.ENTRY
+    const keys = (Array.isArray(rawEntries) ? rawEntries : [rawEntries].filter(Boolean))
       .map((entry) => entry?.PRIMARYKEY?.['@_KEY'])
       .filter(Boolean)
     const trackIds = keys.map((key) => trackByKey.get(key)).filter(Boolean)
     library.playlists.push(createPlaylist({
       sourceId,
-      name: item?.['@_NAME'] || 'Playlist',
+      name,
       parentId,
       trackIds,
       sourceTrackRefs: trackIds,
@@ -497,10 +516,56 @@ export function generateTraktorNml(library) {
   ].join('\n')
 }
 
+export function generateM3u(library, options = {}) {
+  const tracks = library?.tracks || []
+  const lines = ['#EXTM3U']
+  if (options.playlistName) {
+    lines.push(`#PLAYLIST:${String(options.playlistName).replace(/[\r\n]+/g, ' ')}`)
+  }
+  for (const track of tracks) {
+    const duration = Number.isFinite(Number(track.duration)) ? Math.round(Number(track.duration)) : -1
+    const label = [track.artist, track.title].filter(Boolean).join(' - ') || track.filename || 'Unknown Track'
+    lines.push(`#EXTINF:${duration},${String(label).replace(/[\r\n]+/g, ' ')}`)
+    if (track.path) lines.push(track.path)
+  }
+  return `${lines.join('\n')}\n`
+}
+
+function csvCell(value) {
+  const text = String(value ?? '')
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+export function generateCsv(library) {
+  const tracks = library?.tracks || []
+  const headers = ['title', 'artist', 'album', 'genre', 'bpm', 'key', 'duration', 'path', 'comment', 'year', 'rating']
+  const rows = [headers.join(',')]
+  for (const track of tracks) {
+    rows.push([
+      track.title || '',
+      track.artist || '',
+      track.album || '',
+      track.genre || '',
+      track.bpm ?? '',
+      track.key || '',
+      track.duration ?? '',
+      track.path || '',
+      track.comment || '',
+      track.year ?? '',
+      track.rating ?? '',
+    ].map(csvCell).join(','))
+  }
+  return `${rows.join('\n')}\n`
+}
+
+export function generateJson(library) {
+  return `${JSON.stringify(library || {}, null, 2)}\n`
+}
+
 export const simpleAdapters = {
-  m3u: { id: SOURCE_FORMATS.M3U, label: 'M3U Playlist', canImport: true, canExport: true, parse: parseM3u },
-  csv: { id: SOURCE_FORMATS.CSV, label: 'CSV', canImport: true, canExport: true, parse: parseCsv },
-  json: { id: SOURCE_FORMATS.JSON, label: 'Sound It DJ JSON', canImport: true, canExport: true, parse: parseJson },
+  m3u: { id: SOURCE_FORMATS.M3U, label: 'M3U Playlist', canImport: true, canExport: true, parse: parseM3u, generate: generateM3u },
+  csv: { id: SOURCE_FORMATS.CSV, label: 'CSV', canImport: true, canExport: true, parse: parseCsv, generate: generateCsv },
+  json: { id: SOURCE_FORMATS.JSON, label: 'Sound It DJ JSON', canImport: true, canExport: true, parse: parseJson, generate: generateJson },
   traktor: { id: SOURCE_FORMATS.TRAKTOR, label: 'Traktor', canImport: true, canExport: true, parse: parseTraktorNml, generate: generateTraktorNml },
   folder: { id: SOURCE_FORMATS.FOLDER, label: 'Folder', canImport: true, canExport: false, load: loadFolderLibrary },
 }

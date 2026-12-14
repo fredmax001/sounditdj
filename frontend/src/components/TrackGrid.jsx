@@ -1,9 +1,13 @@
 import React from 'react'
-import { Play, Pause, Music, Star, Clock } from 'lucide-react'
+import { Play, Pause, Music, Star, Clock, HardDrive, BarChart3 } from 'lucide-react'
 import usePlayerStore from '@store/playerStore'
+import useLibraryStore from '@store/libraryStore'
+import { resolveArtworkUrl } from '../utils/audioUrl'
+import toast from 'react-hot-toast'
 
-function TrackGrid({ tracks, selectedTrackId, onSelectTrack, onPlayTrack }) {
+function TrackGrid({ tracks, selectedTrackId, onSelectTrack, onPlayTrack, onOpenExportModal }) {
   const { currentTrack, isPlaying, togglePlay } = usePlayerStore()
+  const { analyzeTrack } = useLibraryStore()
 
   const handlePlay = (track, e) => {
     e.stopPropagation()
@@ -12,6 +16,16 @@ function TrackGrid({ tracks, selectedTrackId, onSelectTrack, onPlayTrack }) {
     } else {
       onPlayTrack?.(track)
     }
+  }
+
+  const handleDragStart = (track, e) => {
+    const payload = {
+      type: 'sounditdj/tracks',
+      trackIds: [track.id],
+      filePaths: [track.path || track.filePath].filter(Boolean),
+    }
+    e.dataTransfer.setData('application/json', JSON.stringify(payload))
+    e.dataTransfer.effectAllowed = 'copyMove'
   }
 
   const formatDuration = (seconds) => {
@@ -41,14 +55,14 @@ function TrackGrid({ tracks, selectedTrackId, onSelectTrack, onPlayTrack }) {
       if (!Array.isArray(tags) || tags.length === 0) return null
       return (
         <div className="flex items-center gap-1 flex-wrap mt-1">
-          {tags.slice(0, 2).map(tag => (
+          {tags.slice(0, 2).map((tag) => (
             <span key={tag} className="px-1.5 py-0.5 bg-brand-accent-dim text-brand-accent text-[9px] rounded-full">
               {tag}
             </span>
           ))}
         </div>
       )
-    } catch (e) {
+    } catch {
       return null
     }
   }
@@ -72,10 +86,13 @@ function TrackGrid({ tracks, selectedTrackId, onSelectTrack, onPlayTrack }) {
           const isSelected = selectedTrackId === track.id
           const isCurrent = currentTrack?.id === track.id
           const isPlayingCurrent = isCurrent && isPlaying
+          const artworkUrl = resolveArtworkUrl(track.artwork)
 
           return (
             <div
               key={track.id}
+              draggable={true}
+              onDragStart={(e) => handleDragStart(track, e)}
               onClick={() => onSelectTrack?.(track)}
               className={`group relative bg-background-secondary border rounded-lg overflow-hidden cursor-pointer transition-all ${
                 isSelected
@@ -85,14 +102,14 @@ function TrackGrid({ tracks, selectedTrackId, onSelectTrack, onPlayTrack }) {
             >
               {/* Artwork */}
               <div className="aspect-square bg-background-tertiary relative overflow-hidden">
-                {track.artwork ? (
-                  <img src={track.artwork} alt="" className="w-full h-full object-cover" />
+                {artworkUrl ? (
+                  <img src={artworkUrl} alt="" className="w-full h-full object-cover" loading="lazy" />
                 ) : (
                   <div className="w-full h-full flex items-center justify-center">
                     <Music className="w-8 h-8 text-text-muted" />
                   </div>
                 )}
-                
+
                 {/* Play overlay */}
                 <div className={`absolute inset-0 bg-black/40 flex items-center justify-center transition-opacity ${
                   isPlayingCurrent ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
@@ -107,6 +124,34 @@ function TrackGrid({ tracks, selectedTrackId, onSelectTrack, onPlayTrack }) {
                       <Play className="w-5 h-5 ml-0.5" />
                     )}
                   </button>
+                </div>
+
+                {/* Quick Actions */}
+                <div className="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      analyzeTrack(track.id)
+                        .then((u) => toast.success(`Analyzed: ${u.bpm || '--'} BPM · ${u.key || '--'}`))
+                        .catch((err) => toast.error(err.message))
+                    }}
+                    className="p-1 rounded bg-black/70 text-brand-sky hover:text-white"
+                    title="Analyze Track"
+                  >
+                    <BarChart3 className="w-3 h-3" />
+                  </button>
+                  {onOpenExportModal && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onOpenExportModal([track])
+                      }}
+                      className="p-1 rounded bg-black/70 text-brand-accent hover:text-white"
+                      title="Export to USB"
+                    >
+                      <HardDrive className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
 
                 {/* BPM badge */}

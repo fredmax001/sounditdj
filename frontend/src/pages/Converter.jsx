@@ -200,60 +200,54 @@ const Converter = () => {
   }
 
   return (
-    <div className="h-full bg-background-primary">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+    <div className="h-full bg-background-primary overflow-y-auto">
+      <div className="max-w-5xl mx-auto px-6 py-6">
         {/* Header */}
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="flex items-center gap-4 mb-10"
-        >
-          <div className="w-12 h-12 rounded-xl bg-brand-accent flex items-center justify-center">
-            <Repeat className="w-6 h-6 text-black" />
+        <div className="flex items-center gap-3 mb-6 pb-4 border-b border-border">
+          <div className="w-10 h-10 rounded-lg bg-brand-accent/15 border border-brand-accent/30 text-brand-accent flex items-center justify-center shrink-0">
+            <Repeat className="w-5 h-5" />
           </div>
           <div>
-            <h1 className="font-display text-4xl font-bold text-white">
-              Audio <span className="text-gradient">converter</span>
+            <h1 className="text-xl font-bold text-text-primary uppercase tracking-wide">
+              Audio Format Converter
             </h1>
-            <p className="text-text-secondary">Convert your audio files between different formats</p>
+            <p className="text-xs font-light text-text-secondary">
+              Convert tracks cleanly between MP3, WAV, FLAC, and AAC for club systems or archiving.
+            </p>
           </div>
-        </motion.div>
+        </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Main Content */}
           <div className="lg:col-span-2">
             {/* Upload Area */}
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
+            <div
               {...getRootProps()}
-              className={`p-10 rounded-2xl border-2 border-dashed transition-all cursor-pointer mb-6 ${
+              className={`p-8 rounded-xl border-2 border-dashed transition-all cursor-pointer mb-6 ${
                 isDragActive
                   ? 'border-brand-accent bg-brand-accent-dim'
-                  : 'border-brand-accent/20 bg-background-secondary hover:border-brand-accent/50'
+                  : 'border-border bg-background-secondary hover:border-brand-accent/50'
               }`}
             >
               <input {...getInputProps()} />
-              <div className="flex flex-col items-center gap-5">
-                <motion.div
-                  animate={isDragActive ? { scale: [1, 1.1, 1] } : {}}
-                  transition={{ duration: 0.5, repeat: isDragActive ? Infinity : 0 }}
-                  className={`w-20 h-20 rounded-2xl flex items-center justify-center transition-colors ${
-                    isDragActive ? 'bg-brand-accent' : 'bg-background-tertiary'
+              <div className="flex flex-col items-center gap-3">
+                <div
+                  className={`w-14 h-14 rounded-xl flex items-center justify-center transition-colors ${
+                    isDragActive ? 'bg-brand-accent text-brand-primary' : 'bg-background-tertiary text-brand-accent'
                   }`}
                 >
-                  <Upload className={`w-10 h-10 ${isDragActive ? 'text-black' : 'text-brand-accent'}`} />
-                </motion.div>
+                  <Upload className="w-7 h-7" />
+                </div>
                 <div className="text-center">
-                  <p className="text-white text-xl font-semibold mb-2">
-                    {isDragActive ? 'Drop files here' : 'Drag & drop audio files'}
+                  <p className="text-text-primary text-sm font-bold mb-1">
+                    {isDragActive ? 'Drop files here' : 'Drag & drop audio files to convert'}
                   </p>
-                  <p className="text-text-secondary">
+                  <p className="text-xs font-light text-text-secondary">
                     or click to browse (MP3, WAV, FLAC, AAC)
                   </p>
                 </div>
               </div>
-            </motion.div>
+            </div>
 
             {/* File List */}
             <AnimatePresence>

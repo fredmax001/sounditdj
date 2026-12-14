@@ -3,10 +3,14 @@ node_modules/
 
 # Environment variables
 .env
+.env.*
+!.env.example
 
 # Database
 database/*.db
-database/*.sqlite
+database/*.db-shm
+database/*.db-wal
+database/*.sqlite*
 
 # Uploads
 uploads/

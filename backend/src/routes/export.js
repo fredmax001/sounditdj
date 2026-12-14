@@ -101,19 +101,22 @@ function generateM3U(playlist, tracks) {
   return content
 }
 
+import { sanitizeCsvCell } from '../lib/adminAudit.js'
+
 function generateCSV(tracks) {
   let content = 'Position,Title,Artist,Album,BPM,Key,Duration,Filename\n'
 
   tracks.forEach((track, index) => {
+    const quote = (v) => `"${sanitizeCsvCell(v).replace(/"/g, '""')}"`
     const row = [
       index + 1,
-      `"${(track.title || '').replace(/"/g, '""')}"`,
-      `"${(track.artist || '').replace(/"/g, '""')}"`,
-      `"${(track.album || '').replace(/"/g, '""')}"`,
+      quote(track.title || ''),
+      quote(track.artist || ''),
+      quote(track.album || ''),
       track.bpm || '',
       track.key || '',
       track.duration || '',
-      track.filename,
+      quote(track.filename || ''),
     ].join(',')
 
     content += `${row}\n`
@@ -130,12 +133,12 @@ function generateXML(playlist, tracks, cuePointsMap) {
 
   tracks.forEach((track, index) => {
     const trackNum = index + 1
-    content += `    <TRACK TrackID="${trackNum}" Name="${escapeXml(track.title || '')}" Artist="${escapeXml(track.artist || '')}" Album="${escapeXml(track.album || '')}" TotalTime="${formatDuration(track.duration)}"\n`
+    content += `    <TRACK TrackID="${trackNum}" Name="${escapeXml(track.title || '')}" Artist="${escapeXml(track.artist || '')}" Album="${escapeXml(track.album || '')}" TotalTime="${Math.round(Number(track.duration || 0))}"\n`
     if (track.bpm) {
       content += `           Tempo="${Math.round(track.bpm)}"\n`
     }
     if (track.key) {
-      content += `           Tonality="${track.key}"\n`
+      content += `           Tonality="${escapeXml(track.key)}"\n`
     }
     let locationPath = track.path || `/uploads/tracks/${track.filename}`
     if (locationPath) {
@@ -201,17 +204,17 @@ function formatCueTime(seconds) {
 
 function hexToRed(hex) {
   if (!hex || typeof hex !== 'string' || hex.length < 7) return 0
-  return parseInt(hex.slice(1, 3), 16) / 255
+  return parseInt(hex.slice(1, 3), 16) || 0
 }
 
 function hexToGreen(hex) {
   if (!hex || typeof hex !== 'string' || hex.length < 7) return 0
-  return parseInt(hex.slice(3, 5), 16) / 255
+  return parseInt(hex.slice(3, 5), 16) || 0
 }
 
 function hexToBlue(hex) {
   if (!hex || typeof hex !== 'string' || hex.length < 7) return 0
-  return parseInt(hex.slice(5, 7), 16) / 255
+  return parseInt(hex.slice(5, 7), 16) || 0
 }
 
 export default router

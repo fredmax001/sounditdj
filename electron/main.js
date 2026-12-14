@@ -1,10 +1,12 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, protocol, session } = require('electron')
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, session, Menu, powerMonitor } = require('electron')
 const path = require('path')
 const { pathToFileURL } = require('url')
 const { Readable } = require('stream')
 const isDev = require('electron-is-dev')
 const fs = require('fs-extra')
 const os = require('os')
+const { spawn, spawnSync } = require('child_process')
+const crypto = require('crypto')
 
 // Register custom local-media streaming scheme BEFORE app is ready so HTML5 <audio>
 // and Web Audio API (AudioContext.decodeAudioData) can stream and seek local audio files with CORS.
@@ -34,6 +36,42 @@ const AUDIO_MIME_BY_EXT = {
   '.webm': 'audio/webm',
 }
 
+function nodeReadStreamToWeb(filePath, opts = undefined) {
+  let nodeStream = null
+  return new ReadableStream({
+    start(controller) {
+      nodeStream = fs.createReadStream(filePath, opts)
+      nodeStream.on('data', (chunk) => {
+        try {
+          controller.enqueue(chunk)
+        } catch {
+          nodeStream?.destroy()
+        }
+      })
+      nodeStream.on('end', () => {
+        try {
+          controller.close()
+        } catch {
+          // stream already closed/cancelled
+        }
+      })
+      nodeStream.on('error', (err) => {
+        try {
+          controller.error(err)
+        } catch {
+          // stream already closed/cancelled
+        }
+      })
+    },
+    cancel() {
+      if (nodeStream && !nodeStream.destroyed) {
+        nodeStream.destroy()
+      }
+      nodeStream = null
+    },
+  })
+}
+
 function registerLocalMediaProtocol() {
   protocol.handle('soundit-media', async (request) => {
     try {
@@ -53,24 +91,40 @@ function registerLocalMediaProtocol() {
         'Content-Type': contentType,
         'Accept-Ranges': 'bytes',
         'Access-Control-Allow-Origin': '*',
-        'Cache-Control': 'no-store',
+        'Cache-Control': 'private, max-age=3600',
+        'Vary': 'Range',
       }
 
       const rangeHeader = request.headers.get('range') || request.headers.get('Range')
       if (rangeHeader) {
         const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim())
         if (match) {
-          const start = match[1] ? parseInt(match[1], 10) : 0
-          const end = match[2] ? Math.min(parseInt(match[2], 10), totalSize - 1) : totalSize - 1
-          if (start >= totalSize || start > end) {
+          let start = match[1] ? parseInt(match[1], 10) : 0
+          let end = match[2] ? Math.min(parseInt(match[2], 10), totalSize - 1) : totalSize - 1
+          if (!match[1] && match[2]) {
+            // Suffix-byte-range-spec: bytes=-N
+            const suffixLen = parseInt(match[2], 10)
+            start = Math.max(0, totalSize - suffixLen)
+            end = totalSize - 1
+          }
+          if (start >= totalSize || start > end || Number.isNaN(start) || Number.isNaN(end)) {
             return new Response(null, {
               status: 416,
               headers: { ...baseHeaders, 'Content-Range': `bytes */${totalSize}` },
             })
           }
           const chunkSize = end - start + 1
-          const stream = fs.createReadStream(filePath, { start, end })
-          return new Response(Readable.toWeb(stream), {
+          if (request.method === 'HEAD') {
+            return new Response(null, {
+              status: 206,
+              headers: {
+                ...baseHeaders,
+                'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+                'Content-Length': String(chunkSize),
+              },
+            })
+          }
+          return new Response(nodeReadStreamToWeb(filePath, { start, end }), {
             status: 206,
             headers: {
               ...baseHeaders,
@@ -81,8 +135,17 @@ function registerLocalMediaProtocol() {
         }
       }
 
-      const stream = fs.createReadStream(filePath)
-      return new Response(Readable.toWeb(stream), {
+      if (request.method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            ...baseHeaders,
+            'Content-Length': String(totalSize),
+          },
+        })
+      }
+
+      return new Response(nodeReadStreamToWeb(filePath), {
         status: 200,
         headers: {
           ...baseHeaders,
@@ -131,7 +194,7 @@ function createWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       enableRemoteModule: false,
-      webSecurity: isDev,
+      webSecurity: true,
       preload: path.join(__dirname, 'preload.js'),
     },
     show: false,
@@ -155,18 +218,90 @@ function createWindow() {
     mainWindow = null
   })
 
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    console.error('Renderer process gone:', details)
+    if (mainWindow && !mainWindow.isDestroyed() && details.reason !== 'clean-exit') {
+      mainWindow.loadURL(startUrl).catch(() => {})
+    }
+  })
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    try {
+      const parsed = new URL(String(url))
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        shell.openExternal(parsed.toString())
+      }
+    } catch {
+      // Block malformed or non-HTTP(S) external URLs
+    }
     return { action: 'deny' }
+  })
+
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowedDev = isDev && targetUrl.startsWith('http://localhost:5173')
+    const allowedProd = !isDev && targetUrl.startsWith(`file://${path.join(__dirname, 'frontend-dist')}`)
+    if (!allowedDev && !allowedProd) {
+      event.preventDefault()
+    }
   })
 }
 
+const gotTheLock = app.requestSingleInstanceLock()
+if (!gotTheLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
+    }
+  })
+}
+
+function buildAppMenu() {
+  const isMac = process.platform === 'darwin'
+  const template = [
+    ...(isMac ? [{
+      label: app.name,
+      submenu: [
+        { role: 'about' },
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    }] : []),
+    { role: 'fileMenu' },
+    { role: 'editMenu' },
+    ...(isDev ? [{ role: 'viewMenu' }] : []),
+    { role: 'windowMenu' },
+  ]
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
+
 app.whenReady().then(() => {
+  buildAppMenu()
   registerLocalMediaProtocol()
+
+  powerMonitor.on('suspend', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('system-power-event', { type: 'suspend', at: new Date().toISOString() })
+    }
+  })
+
+  powerMonitor.on('resume', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('system-power-event', { type: 'resume', at: new Date().toISOString() })
+    }
+  })
 
   // Ensure packaged file:// requests to sounditdj.cloud pass same-origin CORS checks
   session.defaultSession.webRequest.onBeforeSendHeaders(
-    { urls: ['https://sounditdj.cloud/*', 'https://www.sounditdj.cloud/*', 'http://31.97.116.21/*'] },
+    { urls: ['https://sounditdj.cloud/*', 'https://www.sounditdj.cloud/*'] },
     (details, callback) => {
       details.requestHeaders.Origin = 'https://sounditdj.cloud'
       details.requestHeaders.Referer = 'https://sounditdj.cloud/'
@@ -567,7 +702,15 @@ ipcMain.handle('discover-libraries', async (_event, source, customDir = null) =>
 
 // ── Local DJ Import & Real-Time Analysis ─────────────────────────────────────
 
+let lastProgressEmitByChannel = new Map()
 function sendProgress(channel, payload) {
+  const isTerminal = payload?.stage === 'complete' || payload?.stage === 'error' || payload?.status === 'completed' || payload?.status === 'failed' || payload?.status === 'cancelled'
+  const now = Date.now()
+  const prev = lastProgressEmitByChannel.get(channel) || 0
+  if (!isTerminal && now - prev < 250) {
+    return
+  }
+  lastProgressEmitByChannel.set(channel, now)
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload)
   }
@@ -580,7 +723,7 @@ ipcMain.handle('cancel-local-import', () => {
 
 ipcMain.handle('parse-and-analyze-local-import', async (_event, payload = {}) => {
   activeImportCancelled = false
-  const { source, filePaths = [], folderPath = null, seratoDir = null, analyzeAudio = true } = payload
+  const { source, filePaths = [], folderPath = null, droppedPaths = [], seratoDir = null, analyzeAudio = true } = payload
   const startedAt = Date.now()
 
   const logsDir = path.join(app.getPath('userData'), 'logs')
@@ -807,6 +950,134 @@ ipcMain.handle('parse-and-analyze-local-import', async (_event, payload = {}) =>
           created_at: new Date().toISOString(),
         })
       }
+    } else if (source === 'dropped') {
+      const AUDIO_EXTS = new Set(['.mp3', '.wav', '.flac', '.m4a', '.aac', '.aiff', '.aif', '.ogg', '.alac', '.opus'])
+      const DJ_LIB_EXTS = new Set(['.xml', '.nml', '.crate', '.m3u', '.m3u8', '.plist'])
+      const inputPaths = (droppedPaths.length ? droppedPaths : filePaths).filter(Boolean)
+      const looseTrackIds = []
+
+      const walkDroppedDir = async (rootDir) => {
+        const bySubdir = new Map()
+        const walk = async (dir) => {
+          let entries = []
+          try {
+            entries = await fs.readdir(dir, { withFileTypes: true })
+          } catch {
+            return
+          }
+          for (const entry of entries) {
+            if (entry.name.startsWith('.')) continue
+            const full = path.join(dir, entry.name)
+            if (entry.isDirectory()) {
+              await walk(full)
+            } else if (entry.isFile() && AUDIO_EXTS.has(path.extname(entry.name).toLowerCase())) {
+              const relDir = path.relative(rootDir, dir).replace(/\\/g, '/')
+              if (!bySubdir.has(relDir)) bySubdir.set(relDir, [])
+              bySubdir.get(relDir).push(full)
+            }
+          }
+        }
+        await walk(rootDir)
+
+        const rootName = path.basename(rootDir) || 'Dropped Folder'
+        if (payload.preserveSubfolders !== false && bySubdir.size > 1) {
+          const rootFolderId = `folder-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+          combinedFolders.push({ id: rootFolderId, name: rootName, parent_id: null })
+          for (const [relDir, files] of bySubdir.entries()) {
+            const trackIds = []
+            for (const fp of files) {
+              const t = addTrackDeduped({
+                title: path.basename(fp, path.extname(fp)),
+                path: fp,
+                filename: path.basename(fp),
+                missing: false,
+              })
+              trackIds.push(t.id)
+            }
+            const plName = relDir ? relDir.split('/').join(' / ') : rootName
+            combinedPlaylists.push({
+              id: `pl-${Date.now()}-${combinedPlaylists.length + 1}-${Math.random().toString(36).slice(2, 6)}`,
+              name: plName,
+              folder_id: rootFolderId,
+              trackIds,
+              track_count: trackIds.length,
+              source: 'dropped',
+              created_at: new Date().toISOString(),
+            })
+          }
+        } else {
+          const trackIds = []
+          for (const files of bySubdir.values()) {
+            for (const fp of files) {
+              const t = addTrackDeduped({
+                title: path.basename(fp, path.extname(fp)),
+                path: fp,
+                filename: path.basename(fp),
+                missing: false,
+              })
+              trackIds.push(t.id)
+            }
+          }
+          if (trackIds.length) {
+            combinedPlaylists.push({
+              id: `pl-${Date.now()}-${combinedPlaylists.length + 1}-${Math.random().toString(36).slice(2, 6)}`,
+              name: rootName,
+              folder_id: null,
+              trackIds,
+              track_count: trackIds.length,
+              source: 'dropped',
+              created_at: new Date().toISOString(),
+            })
+          }
+        }
+      }
+
+      for (const p of inputPaths) {
+        if (activeImportCancelled) break
+        let st = null
+        try {
+          st = await fs.stat(p)
+        } catch {
+          warnings.push(`Path not accessible: ${p}`)
+          continue
+        }
+        if (st.isDirectory()) {
+          writeLog(`Scanning dropped folder: ${p}`)
+          await walkDroppedDir(p)
+        } else if (st.isFile()) {
+          const ext = path.extname(p).toLowerCase()
+          if (AUDIO_EXTS.has(ext)) {
+            const t = addTrackDeduped({
+              title: path.basename(p, ext),
+              path: p,
+              filename: path.basename(p),
+              missing: false,
+            })
+            looseTrackIds.push(t.id)
+          } else if (DJ_LIB_EXTS.has(ext)) {
+            try {
+              const lib = await formatsMod.importLibraryPath(p, { readMetadata: false, enrichTags: false })
+              mergeParsedLibrary(lib)
+            } catch (err) {
+              warnings.push(`Failed to parse ${path.basename(p)}: ${err.message}`)
+            }
+          } else {
+            warnings.push(`Unsupported dropped file: ${path.basename(p)}`)
+          }
+        }
+      }
+
+      if (looseTrackIds.length && combinedPlaylists.length === 0) {
+        combinedPlaylists.push({
+          id: `pl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: `Dropped Tracks (${new Date().toLocaleDateString()})`,
+          folder_id: null,
+          trackIds: looseTrackIds,
+          track_count: looseTrackIds.length,
+          source: 'dropped',
+          created_at: new Date().toISOString(),
+        })
+      }
     } else {
       for (const fp of filePaths) {
         if (activeImportCancelled) break
@@ -998,10 +1269,181 @@ ipcMain.handle('parse-and-analyze-local-import', async (_event, payload = {}) =>
   }
 })
 
-// ── Local Library Persistence (Offline + Instant Load) ───────────────────────
+// ── Profile Isolation (Account vs Local Offline) & Persistent Analysis Jobs ─
+
+let activeProfileId = 'local-offline'
+let activeEntitlement = null
+let localAnalysisCacheInstance = null
+
+const MAX_OFFLINE_ENTITLEMENT_MS = 7 * 24 * 60 * 60 * 1000
+
+function getEntitlementCachePath(profileId = activeProfileId) {
+  return path.join(getProfileDir(profileId), 'entitlement.json')
+}
+
+function isEntitlementRecordValid(ent, profileId = activeProfileId) {
+  if (!sanitizeProfileIdSync(profileId).startsWith('account-')) return false
+  if (!ent || ent.allowed !== true) return false
+  const now = Date.now()
+  if (ent.expiresAt) {
+    const expMs = new Date(ent.expiresAt).getTime()
+    if (!Number.isFinite(expMs) || expMs <= now) return false
+  }
+  if (ent.verifiedAt) {
+    const verMs = new Date(ent.verifiedAt).getTime()
+    if (!Number.isFinite(verMs) || now - verMs > MAX_OFFLINE_ENTITLEMENT_MS) return false
+  }
+  return true
+}
+
+function loadCachedEntitlementSync(profileId = activeProfileId) {
+  try {
+    if (!sanitizeProfileIdSync(profileId).startsWith('account-')) return null
+    const fp = getEntitlementCachePath(profileId)
+    if (!fs.existsSync(fp)) return null
+    const parsed = fs.readJsonSync(fp)
+    return isEntitlementRecordValid(parsed, profileId) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function requireElectronEntitlement() {
+  const current = activeEntitlement && isEntitlementRecordValid(activeEntitlement)
+    ? activeEntitlement
+    : loadCachedEntitlementSync()
+  if (current) {
+    activeEntitlement = current
+    return { ok: true, entitlement: current }
+  }
+  return {
+    ok: false,
+    code: 'SUBSCRIPTION_REQUIRED',
+    error: 'Active Sound It DJ subscription ($7.90/mo or $79/yr) or 14-day free trial required. Subscribe on sounditdj.cloud to use Export, Convert, and Tools.',
+  }
+}
+
+function sanitizeProfileIdSync(rawProfileId) {
+  const raw = String(rawProfileId || '').trim()
+  if (!raw || raw === 'local-offline') return 'local-offline'
+  if (raw === 'signed-out') return 'signed-out'
+  const withoutPrefix = raw.startsWith('account-') ? raw.slice('account-'.length) : raw
+  const cleaned = withoutPrefix.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '')
+  if (!cleaned) return 'local-offline'
+  return `account-${cleaned}`
+}
+
+function getProfileDir(profileId = activeProfileId) {
+  const safeId = sanitizeProfileIdSync(profileId)
+  const dir = path.join(app.getPath('userData'), 'profiles', safeId)
+  fs.ensureDirSync(dir)
+  return dir
+}
+
+ipcMain.handle('set-active-profile', async (_event, profileId) => {
+  const nextId = sanitizeProfileIdSync(profileId)
+  activeProfileId = nextId
+  localAnalysisCacheInstance = null
+  activeEntitlement = loadCachedEntitlementSync(nextId)
+  const profileDir = getProfileDir(nextId)
+  return { success: true, profileId: nextId, profileDir, entitlement: activeEntitlement }
+})
+
+ipcMain.handle('get-entitlement-status', async () => {
+  const cached = activeEntitlement && isEntitlementRecordValid(activeEntitlement)
+    ? activeEntitlement
+    : loadCachedEntitlementSync()
+  if (cached) {
+    activeEntitlement = cached
+    return cached
+  }
+  return {
+    allowed: false,
+    status: activeProfileId.startsWith('account-') ? 'free' : 'offline',
+    reason: 'Subscribe or sign in with an active sounditdj.cloud account.',
+  }
+})
+
+ipcMain.handle('sync-entitlement', async (_event, { token = null, apiBaseUrl = 'https://sounditdj.cloud' } = {}) => {
+  if (!token || !activeProfileId.startsWith('account-')) {
+    activeEntitlement = null
+    return { allowed: false, status: 'offline' }
+  }
+  const cleanBase = String(apiBaseUrl || 'https://sounditdj.cloud').replace(/\/+$/, '')
+  try {
+    const res = await fetch(`${cleanBase}/api/billing/status`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'x-soundit-client': 'electron-desktop',
+      },
+    })
+    if (res.ok) {
+      const data = await res.json().catch(() => null)
+      if (data?.entitlement) {
+        const record = {
+          ...data.entitlement,
+          verifiedAt: new Date().toISOString(),
+        }
+        activeEntitlement = record
+        await fs.writeJson(getEntitlementCachePath(), record, { spaces: 2 }).catch(() => {})
+        return record
+      }
+    } else if (res.status === 401 || res.status === 403) {
+      activeEntitlement = null
+      await fs.remove(getEntitlementCachePath()).catch(() => {})
+      return { allowed: false, status: 'unauthenticated' }
+    }
+  } catch {
+    // Offline fallback only uses server-verified cache still within expiry & 7-day grace
+  }
+  const cached = loadCachedEntitlementSync()
+  if (cached) {
+    activeEntitlement = cached
+    return cached
+  }
+  return { allowed: false, status: 'free' }
+})
+
+ipcMain.handle('load-analysis-job', async () => {
+  try {
+    if (activeProfileId === 'signed-out') return null
+    const jobMod = await loadBackendModule('library/analysisJobStore.js')
+    if (!jobMod?.loadAnalysisJob) return null
+    return await jobMod.loadAnalysisJob(getProfileDir())
+  } catch {
+    return null
+  }
+})
+
+ipcMain.handle('save-analysis-job', async (_event, jobState = {}) => {
+  try {
+    if (activeProfileId === 'signed-out') return null
+    const jobMod = await loadBackendModule('library/analysisJobStore.js')
+    if (!jobMod?.saveAnalysisJobCheckpoint) return null
+    return await jobMod.saveAnalysisJobCheckpoint(getProfileDir(), {
+      ...jobState,
+      profileId: activeProfileId,
+    })
+  } catch (err) {
+    return { error: err.message }
+  }
+})
+
+ipcMain.handle('clear-analysis-job', async () => {
+  try {
+    if (activeProfileId === 'signed-out') return { cleared: true }
+    const jobMod = await loadBackendModule('library/analysisJobStore.js')
+    if (!jobMod?.clearAnalysisJob) return { cleared: true }
+    return await jobMod.clearAnalysisJob(getProfileDir())
+  } catch {
+    return { cleared: false }
+  }
+})
+
+// ── Local Library Persistence (Profile-Isolated Offline + Instant Load) ──────
 
 function getLocalLibraryFile() {
-  return path.join(app.getPath('userData'), 'sounditdj-library.json')
+  return path.join(getProfileDir(), 'sounditdj-library.json')
 }
 
 ipcMain.handle('load-local-library', async () => {
@@ -1137,6 +1579,8 @@ ipcMain.handle('recheck-local-tracks', async (_event, tracks = []) => {
 })
 
 ipcMain.handle('relocate-missing-tracks', async (_event, { tracks = [], searchDir }) => {
+  const guard = requireElectronEntitlement()
+  if (!guard.ok) return { success: false, code: guard.code, error: guard.error }
   if (!searchDir || !(await fs.pathExists(searchDir))) {
     return { success: false, error: 'Selected search folder does not exist.' }
   }
@@ -1214,8 +1658,8 @@ function buildPlaylistPathPrefix(playlist, foldersById) {
 function normalizeLibraryForExport(payload) {
   const tracks = (payload.tracks || []).map((t) => ({
     ...t,
-    sourceId: String(t.sourceId || t.id),
-    id: String(t.id || t.sourceId),
+    sourceId: String(t.sourceId || t.source_id || t.id),
+    id: String(t.id || t.sourceId || t.source_id),
     path: t.path || t.filePath || '',
     filename: t.filename || (t.path ? path.basename(t.path) : `${t.title || 'Track'}.mp3`),
     cues: t.cues || [],
@@ -1233,16 +1677,24 @@ function normalizeLibraryForExport(payload) {
     children: [],
   }))
 
-  const playlists = (payload.playlists || []).map((p) => ({
-    sourceId: String(p.id),
-    id: String(p.id),
-    name: p.name,
-    parentId: p.folder_id ? String(p.folder_id) : null,
-    folder_id: p.folder_id ? String(p.folder_id) : null,
-    isFolder: false,
-    trackIds: (p.trackIds || []).map(String),
-    children: [],
-  }))
+  const playlists = (payload.playlists || []).map((p) => {
+    const rawIds =
+      Array.isArray(p.trackIds) && p.trackIds.length
+        ? p.trackIds
+        : Array.isArray(p.tracks)
+        ? p.tracks.map((t) => (typeof t === 'object' ? (t.sourceId || t.id) : t))
+        : []
+    return {
+      sourceId: String(p.id || p.sourceId || `pl-${Date.now()}`),
+      id: String(p.id || p.sourceId || `pl-${Date.now()}`),
+      name: p.name || 'Sound It DJ Playlist',
+      parentId: p.folder_id || p.parentId ? String(p.folder_id || p.parentId) : null,
+      folder_id: p.folder_id || p.parentId ? String(p.folder_id || p.parentId) : null,
+      isFolder: Boolean(p.isFolder),
+      trackIds: rawIds.filter(Boolean).map(String),
+      children: [],
+    }
+  })
 
   return {
     source: 'sounditdj',
@@ -1252,6 +1704,124 @@ function normalizeLibraryForExport(payload) {
     rawPlaylists: playlists,
     warnings: [],
   }
+}
+
+function runRekordboxBridge(request) {
+  return new Promise((resolve, reject) => {
+    const bridgeRoot = app.isPackaged
+      ? path.join(process.resourcesPath, 'rekordbox-bridge')
+      : path.join(__dirname, 'rekordbox-bridge')
+    const bridgePath = path.join(bridgeRoot, 'bridge.py')
+    const executableName = process.platform === 'win32'
+      ? 'sounditdj-rekordbox-bridge.exe'
+      : 'sounditdj-rekordbox-bridge'
+    const bundledExecutable = path.join(bridgeRoot, 'bin', executableName)
+    const candidates = fs.existsSync(bundledExecutable)
+      ? [[bundledExecutable, []]]
+      : (process.platform === 'win32'
+        ? [['py', ['-3.11', bridgePath]], ['py', ['-3.9', bridgePath]]]
+        : [['python3.11', [bridgePath]], ['python3', [bridgePath]]])
+    let index = 0
+    const attempt = () => {
+      const [python, args] = candidates[index++]
+      const child = spawn(python, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      let stdout = ''
+      let stderr = ''
+      let spawnFailed = false
+      child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk })
+      child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk })
+      child.on('error', (error) => {
+        spawnFailed = true
+        if (error.code === 'ENOENT' && index < candidates.length) return attempt()
+        reject(new Error(`Could not start the Rekordbox bridge. Build the bundled adapter with python3 electron/rekordbox-bridge/build.py. Details: ${error.message}`))
+      })
+      child.on('close', (code) => {
+        if (spawnFailed) return
+        let response
+        try { response = JSON.parse(stdout) } catch {
+          return reject(new Error(stderr.trim() || `Rekordbox bridge exited with code ${code} without a valid response.`))
+        }
+        if (code !== 0 || !response.success) return reject(new Error(response.error || stderr.trim() || 'Rekordbox bridge failed.'))
+        resolve(response)
+      })
+      child.stdin.end(JSON.stringify(request))
+    }
+    attempt()
+  })
+}
+
+async function createRekordboxBackup(dbPath) {
+  const dbDir = path.dirname(dbPath)
+  const dateTag = new Date().toISOString().replace(/[:.]/g, '-')
+  const backupDir = path.join(app.getPath('documents'), 'Sound It DJ Backups', 'Rekordbox', dateTag)
+  await fs.ensureDir(backupDir)
+  const names = ['master.db', 'masterPlaylists6.xml', 'master.db-wal', 'master.db-shm']
+  const files = []
+  for (const name of names) {
+    const source = path.join(dbDir, name)
+    if (!(await fs.pathExists(source))) continue
+    const destination = path.join(backupDir, name)
+    await fs.copyFile(source, destination, fs.constants.COPYFILE_EXCL)
+    const [srcStat, dstStat] = await Promise.all([fs.stat(source), fs.stat(destination)])
+    const [srcHash, dstHash] = await Promise.all([hashFile(source), hashFile(destination)])
+    if (srcStat.size !== dstStat.size || srcHash !== dstHash) {
+      throw new Error(`Backup verification failed for ${name}. The library has not been changed.`)
+    }
+    files.push(destination)
+  }
+  if (!files.some((p) => path.basename(p) === 'master.db')) throw new Error('Rekordbox master.db was not included in the backup.')
+  return backupDir
+}
+
+function hashFile(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256')
+    const stream = fs.createReadStream(filePath)
+    stream.on('error', reject)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('end', () => resolve(hash.digest('hex')))
+  })
+}
+
+async function restoreRekordboxBackup(dbPath, backupDir) {
+  const dbDir = path.dirname(dbPath)
+  for (const name of ['master.db', 'masterPlaylists6.xml', 'master.db-wal', 'master.db-shm']) {
+    const backup = path.join(backupDir, name)
+    if (await fs.pathExists(backup)) await fs.copyFile(backup, path.join(dbDir, name))
+    else if (name === 'master.db-wal' || name === 'master.db-shm') await fs.remove(path.join(dbDir, name))
+  }
+}
+
+function isRekordboxRunning() {
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    const appProcess = spawnSync('pgrep', ['-ix', 'rekordbox'], { encoding: 'utf8' })
+    const agentProcess = spawnSync('pgrep', ['-if', 'rekordboxAgent'], { encoding: 'utf8' })
+    return appProcess.status !== 1 || agentProcess.status !== 1
+      || Boolean(appProcess.error || agentProcess.error || appProcess.stderr?.trim() || agentProcess.stderr?.trim())
+  }
+  if (process.platform === 'win32') {
+    const result = spawnSync('tasklist', ['/FI', 'IMAGENAME eq rekordbox.exe'], { encoding: 'utf8' })
+    return /rekordbox\.exe/i.test(result.stdout || '')
+  }
+  return true
+}
+
+function getRekordboxMasterPath() {
+  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Pioneer', 'rekordbox', 'master.db')
+  if (process.platform === 'win32') return path.join(os.homedir(), 'AppData', 'Roaming', 'Pioneer', 'rekordbox', 'master.db')
+  return ''
+}
+
+function getFolderAncestry(folderId, foldersById) {
+  const parts = []
+  let current = folderId
+  let guard = 0
+  while (current && foldersById.has(String(current)) && guard++ < 32) {
+    const folder = foldersById.get(String(current))
+    parts.unshift(folder.name)
+    current = folder.parent_id || folder.parentId
+  }
+  return parts
 }
 
 function generateSimpleM3u(tracks) {
@@ -1264,11 +1834,84 @@ function generateSimpleM3u(tracks) {
 }
 
 ipcMain.handle('export-local-software', async (_event, payload = {}) => {
+  const guard = requireElectronEntitlement()
+  if (!guard.ok) return { success: false, code: guard.code, error: guard.error }
   const { target, outputDir, options = {} } = payload
   const lib = normalizeLibraryForExport(payload)
   const targetDir = outputDir || getDefaultPaths(target).exportDir
 
   try {
+    if (target === 'rekordbox') {
+      const dbPath = options.dbPath || getRekordboxMasterPath()
+      if (!dbPath || !(await fs.pathExists(dbPath))) {
+        throw new Error('Could not find the local Rekordbox master.db. Open Rekordbox once to create its library, then try again.')
+      }
+      const trackIdSet = new Set(lib.tracks.flatMap((track) => [String(track.id), String(track.sourceId)]))
+      const missingMediaCount = lib.tracks.filter((track) => !track.path || !fs.existsSync(track.path)).length
+      const unresolvedMembershipCount = lib.rawPlaylists.reduce((count, playlist) => (
+        count + (playlist.trackIds || []).filter((id) => !trackIdSet.has(String(id))).length
+      ), 0)
+      if (missingMediaCount || unresolvedMembershipCount) {
+        throw new Error(
+          `Rekordbox was not changed. Preflight found ${missingMediaCount} track file(s) missing at their saved paths and ${unresolvedMembershipCount} playlist reference(s) with no matching Sound It DJ track record. Reconnect or relocate the missing music, then re-import the affected Serato crates before exporting.`
+        )
+      }
+      if (isRekordboxRunning()) {
+        throw new Error('Quit Rekordbox completely before syncing. Sound It DJ will not write to an open library.')
+      }
+      const backupDir = await createRekordboxBackup(dbPath)
+      const foldersById = new Map((lib.rawFolders || []).map((folder) => [String(folder.id), folder]))
+      const bridgeFolders = (lib.rawFolders || []).map((folder) => ({
+        id: String(folder.id),
+        path: getFolderAncestry(folder.id, foldersById),
+      }))
+      let result
+      try {
+        result = await runRekordboxBridge({
+          action: 'sync',
+          dbPath,
+          tracks: lib.tracks.map((track) => ({
+            id: track.id,
+            path: track.path,
+            filename: track.filename,
+            title: track.title,
+            artist: track.artist,
+            bpm: track.bpm,
+          })),
+          playlists: lib.rawPlaylists.map((playlist) => ({
+            id: playlist.id,
+            name: playlist.name,
+            parentId: playlist.parentId,
+            trackIds: playlist.trackIds,
+          })),
+          folders: bridgeFolders,
+        })
+      } catch (error) {
+        await restoreRekordboxBackup(dbPath, backupDir).catch((restoreError) => {
+          throw new Error(`${error.message} Automatic restore also failed: ${restoreError.message}. Backup: ${backupDir}`)
+        })
+        throw new Error(`${error.message} The backup was restored. Backup: ${backupDir}`)
+      }
+      sendProgress('local-export-progress', { stage: 'complete', progress: 100, message: 'Synced and verified Rekordbox library.' })
+      return {
+        success: true,
+        target,
+        outputPath: dbPath,
+        backupPath: backupDir,
+        filesWritten: result.playlistCount,
+        trackCount: result.addedTracks + result.reusedTracks,
+        playlistCount: result.playlistCount,
+        addedTracks: result.addedTracks,
+        reusedTracks: result.reusedTracks,
+        addedMemberships: result.addedMemberships,
+        verifiedTrackCount: result.verifiedTrackCount,
+        verifiedMemberships: result.verifiedMemberships,
+        warnings: [
+          ...(result.missingPaths || []).map((p) => `Track file not found: ${p}`),
+          ...(result.missingMemberships ? [`${result.missingMemberships} playlist track references could not be matched.`] : []),
+        ],
+      }
+    }
     await fs.ensureDir(targetDir)
     sendProgress('local-export-progress', { stage: 'preparing', progress: 10, message: `Preparing ${target} export...` })
 
@@ -1318,7 +1961,7 @@ ipcMain.handle('export-local-software', async (_event, payload = {}) => {
         }
       }
       outputPath = targetDir
-    } else if (target === 'rekordbox-xml' || target === 'rekordbox' || target === 'djxml') {
+    } else if (target === 'rekordbox-xml' || target === 'djxml') {
       const rbMod = await loadBackendModule('library/formats/rekordboxXml.js')
       if (!rbMod) throw new Error('Rekordbox XML exporter unavailable')
       const fileName = target === 'djxml' ? 'sounditdj-djxml.xml' : 'rekordbox.xml'
@@ -1401,7 +2044,19 @@ ipcMain.handle('export-local-software', async (_event, payload = {}) => {
   }
 })
 
+ipcMain.handle('check-export-compatibility', async (_event, payload = {}) => {
+  try {
+    const compatMod = await loadBackendModule('library/compatibilityEngine.js')
+    if (!compatMod?.evaluateExportCompatibility) return null
+    return compatMod.evaluateExportCompatibility(payload)
+  } catch (err) {
+    return { error: err.message }
+  }
+})
+
 ipcMain.handle('export-local-usb', async (_event, payload = {}) => {
+  const guard = requireElectronEntitlement()
+  if (!guard.ok) return { success: false, code: guard.code, error: guard.error }
   const { target = 'rekordbox-usb', mountPoint, options = {} } = payload
   if (!mountPoint) return { success: false, error: 'Please select a destination USB drive or folder.' }
 
@@ -1426,6 +2081,12 @@ ipcMain.handle('export-local-usb', async (_event, payload = {}) => {
     const lib = normalizeLibraryForExport(payload)
     if (!lib.tracks.length) {
       return { success: false, error: 'No tracks selected for export.' }
+    }
+    if (options.exportCues === false) {
+      lib.tracks = lib.tracks.map((t) => ({ ...t, cues: [], loops: [] }))
+    }
+    if (options.exportBeatgrid === false) {
+      lib.tracks = lib.tracks.map((t) => ({ ...t, beatgrid: null }))
     }
 
     const profileMap = {
@@ -1485,11 +2146,13 @@ ipcMain.handle('export-local-usb', async (_event, payload = {}) => {
       },
     })
 
-    // Build USB-rewritten library (with paths pointing to copied audio files on USB!)
+    // Build USB-rewritten library (with paths pointing to copied or verified existing audio files on USB!)
     const copiedMap = new Map()
+    const expectedTracksForVerify = []
     for (const entry of report.tracks || []) {
-      if (entry.destination && (entry.status === 'copied' || entry.status === 'exported')) {
+      if (entry.destination && (entry.status === 'copied' || entry.status === 'exported' || entry.status === 'skipped')) {
         copiedMap.set(String(entry.id), entry.destination)
+        expectedTracksForVerify.push(entry)
       }
     }
     const usbLib = {
@@ -1537,19 +2200,47 @@ ipcMain.handle('export-local-usb', async (_event, payload = {}) => {
           await fs.writeFile(path.join(trDir, 'collection.nml'), simpleMod.generateTraktorNml(usbLib), 'utf8')
           extraFiles += 1
         }
+      } else if (target === 'generic-usb' || target === 'standard-usb' || target === 'm3u8') {
+        const simpleMod = await loadBackendModule('library/formats/simple.js')
+        if (simpleMod?.generateM3u) {
+          const playlistsDir = path.join(mountPoint, 'Playlists')
+          await fs.ensureDir(playlistsDir)
+          const trackById = new Map(usbLib.tracks.map((t) => [String(t.sourceId || t.id), t]))
+          const playlistsToWrite = (usbLib.playlists || []).length
+            ? usbLib.playlists
+            : [{ id: 'default', name: 'Sound It DJ Export', trackIds: usbLib.tracks.map((t) => t.sourceId || t.id) }]
+          for (const pl of playlistsToWrite) {
+            const plTracks = (pl.trackIds || [])
+              .map((id) => trackById.get(String(id)))
+              .filter(Boolean)
+              .map((t) => ({
+                ...t,
+                path: path.relative(playlistsDir, t.path).replace(/\\/g, '/'),
+              }))
+            if (!plTracks.length) continue
+            const safeName = String(pl.name || 'Playlist').replace(/[<>:"/\\|?*]+/g, '_').trim() || 'Playlist'
+            await fs.writeFile(
+              path.join(playlistsDir, `${safeName}.m3u8`),
+              simpleMod.generateM3u({ tracks: plTracks }, { playlistName: pl.name }),
+              'utf8'
+            )
+            extraFiles += 1
+          }
+        }
       }
     }
 
     const copiedCount = report?.counts?.copied || 0
+    const skippedCount = report?.counts?.skipped || 0
     const missingCount = (report?.tracks || []).filter((t) => t.status === 'missing').length
     const firstErr = report?.errors?.[0]?.error || report?.errors?.[0]?.message || null
 
-    if (!report?.ok || (copiedCount === 0 && lib.tracks.length > 0)) {
+    if (!report?.ok || (copiedCount === 0 && skippedCount === 0 && lib.tracks.length > 0)) {
       const errMsg = firstErr
         || (missingCount > 0
           ? `0 of ${lib.tracks.length} tracks could be exported because ${missingCount} source audio file(s) were not found on disk. Make sure the original audio files exist on your Mac or external drive.`
           : `0 of ${lib.tracks.length} tracks were copied to ${mountPoint}.`)
-      sendProgress('local-export-progress', { stage: 'error', progress: 0, error: errMsg })
+      sendProgress('local-export-progress', { stage: 'error', status: 'failed', progress: 0, error: errMsg })
       return {
         success: false,
         error: errMsg,
@@ -1558,21 +2249,65 @@ ipcMain.handle('export-local-usb', async (_event, payload = {}) => {
       }
     }
 
+    // Run real post-export USB verification (files, broken links, target DB/playlists)
+    let verification = null
+    const verifierMod = await loadBackendModule('library/usbVerifier.js')
+    if (verifierMod?.verifyUsbExport) {
+      sendProgress('local-export-progress', {
+        stage: 'verify',
+        progress: 96,
+        message: 'Verifying exported audio files, playlists, and DJ database integrity...',
+      })
+      verification = await verifierMod.verifyUsbExport(mountPoint, target, {
+        expectedTracks: expectedTracksForVerify,
+        expectedPlaylists: usbLib.playlists || [],
+      })
+    }
+
+    if (verification && !verification.verified) {
+      const verifyErr = (verification.errors || []).join('; ') || 'Post-export USB verification failed'
+      sendProgress('local-export-progress', {
+        stage: 'error',
+        status: 'failed',
+        progress: 0,
+        error: verifyErr,
+      })
+      return {
+        success: false,
+        error: verifyErr,
+        report,
+        verification,
+        outputPath: mountPoint,
+      }
+    }
+
+    const doneMsg = copiedCount > 0
+      ? `Exported ${copiedCount} track(s) to ${mountPoint}${skippedCount ? ` (${skippedCount} duplicate(s) skipped)` : ''}!`
+      : `All ${skippedCount} track(s) were already present on ${mountPoint} (database & playlists updated).`
+    const combinedWarnings = [
+      ...(report.warnings || []),
+      ...((verification && verification.warnings) || []),
+    ]
     sendProgress('local-export-progress', {
       stage: 'complete',
+      status: 'completed',
       progress: 100,
-      message: `Exported ${copiedCount} track(s) to ${mountPoint}!`,
+      completed: copiedCount,
+      total: copiedCount + skippedCount,
+      message: doneMsg,
     })
 
     return {
       success: true,
       report,
+      verification,
       filesWritten: copiedCount + extraFiles,
+      skippedCount,
       outputPath: mountPoint,
-      warnings: report.warnings || [],
+      warnings: combinedWarnings,
     }
   } catch (error) {
-    sendProgress('local-export-progress', { stage: 'error', progress: 0, error: error.message })
+    sendProgress('local-export-progress', { stage: 'error', status: 'failed', progress: 0, error: error.message })
     return { success: false, error: error.message }
   }
 })
@@ -1611,6 +2346,31 @@ ipcMain.handle('browse-usb-device-tracks', async (_event, mountPoint) => {
   return browseDeviceTracks(mountPoint)
 })
 
+ipcMain.handle('browse-usb-device-library', async (_event, mountPoint) => {
+  const { browseDeviceLibrary, browseDeviceTracks } = await getDevicesModule()
+  if (typeof browseDeviceLibrary === 'function') {
+    return browseDeviceLibrary(mountPoint)
+  }
+  const tracks = await browseDeviceTracks(mountPoint)
+  return { tracks, playlists: [], format: 'folder' }
+})
+
+ipcMain.handle('save-usb-device-playlists', async (_event, payload = {}) => {
+  const guard = requireElectronEntitlement()
+  if (!guard.ok) return { success: false, code: guard.code, error: guard.error }
+  const { mountPoint, playlists = [], tracks = [] } = payload
+  if (!mountPoint) return { success: false, error: 'mountPoint is required' }
+  try {
+    const { saveDevicePlaylists } = await getDevicesModule()
+    if (typeof saveDevicePlaylists !== 'function') {
+      return { success: false, error: 'USB playlist writer unavailable' }
+    }
+    return await saveDevicePlaylists(mountPoint, playlists, tracks)
+  } catch (error) {
+    return { success: false, error: error.message }
+  }
+})
+
 ipcMain.handle('inspect-usb-device', async (_event, mountPoint) => {
   const { inspectDeviceLibrary } = await getDevicesModule()
   return inspectDeviceLibrary(mountPoint)
@@ -1619,6 +2379,195 @@ ipcMain.handle('inspect-usb-device', async (_event, mountPoint) => {
 ipcMain.handle('eject-usb-device', async (_event, identifier) => {
   const { ejectDevice } = await getDevicesModule()
   return ejectDevice(identifier)
+})
+
+async function getTransferEngineModule() {
+  return loadBackendModule('library/transferEngine.js')
+}
+
+ipcMain.handle('cancel-local-transfer', async (_event, jobId) => {
+  const engine = await getTransferEngineModule()
+  if (engine?.cancelTransferJob) {
+    return { cancelled: engine.cancelTransferJob(jobId) }
+  }
+  return { cancelled: false }
+})
+
+ipcMain.handle('import-local-from-usb', async (_event, payload = {}) => {
+  const { filePaths = [], copyAudio = true, jobId = `usb-import-${Date.now()}` } = payload
+  if (!Array.isArray(filePaths) || !filePaths.length) {
+    return { success: false, error: 'filePaths array is required', tracks: [] }
+  }
+
+  const destTracksDir = path.join(getProfileDir(), 'imported-usb')
+  const artworkDir = path.join(getProfileDir(), 'artwork')
+  if (copyAudio) await fs.ensureDir(destTracksDir)
+  await fs.ensureDir(artworkDir)
+
+  const sendProgress = (jobState) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    const totalBytes = Number(jobState.totalBytes) || 0
+    const bytesTransferred = Number(jobState.bytesTransferred) || 0
+    const progress = totalBytes > 0
+      ? Math.round((bytesTransferred / totalBytes) * 100)
+      : jobState.totalCount > 0
+      ? Math.round((jobState.completedCount / jobState.totalCount) * 100)
+      : 0
+
+    mainWindow.webContents.send('local-export-progress', {
+      id: jobId,
+      status: jobState.status === 'completed' ? 'completed' : jobState.status === 'cancelled' ? 'cancelled' : jobState.status === 'failed' ? 'failed' : 'running',
+      stage: jobState.status === 'completed' ? 'complete' : jobState.status === 'failed' ? 'error' : 'copying',
+      progress,
+      currentFile: jobState.currentFile,
+      completed: jobState.completedCount,
+      total: jobState.totalCount,
+      error: jobState.errors?.[0] || null,
+    })
+  }
+
+  let copiedPathMap = new Map()
+  if (copyAudio) {
+    const engine = await getTransferEngineModule()
+    if (engine?.executeVerifiedTransfer) {
+      const transferResult = await engine.executeVerifiedTransfer({
+        jobId,
+        operation: 'import-from-usb',
+        sourcePaths: filePaths,
+        destinationDir: destTracksDir,
+        onProgress: sendProgress,
+      })
+      if (transferResult.status === 'failed' || transferResult.status === 'cancelled') {
+        return {
+          success: false,
+          cancelled: transferResult.status === 'cancelled',
+          error: transferResult.errors?.[0] || 'Transfer aborted',
+          tracks: [],
+        }
+      }
+      for (const item of transferResult.transferredFiles || []) {
+        copiedPathMap.set(item.srcPath, item.destPath)
+      }
+    }
+  }
+
+  let mm = null
+  try {
+    mm = await import('music-metadata')
+  } catch {
+    mm = null
+  }
+
+  const imported = []
+  for (const srcPath of filePaths) {
+    if (!srcPath || !(await fs.pathExists(srcPath))) continue
+    const ext = path.extname(srcPath).toLowerCase()
+    const baseFilename = path.basename(srcPath)
+    let finalPath = srcPath
+
+    if (copyAudio) {
+      if (copiedPathMap.has(srcPath)) {
+        finalPath = copiedPathMap.get(srcPath)
+      } else {
+        let targetPath = path.join(destTracksDir, baseFilename)
+        if (await fs.pathExists(targetPath)) {
+          const stem = path.basename(baseFilename, ext)
+          targetPath = path.join(destTracksDir, `${stem}-${Date.now().toString(36)}${ext}`)
+        }
+        await fs.copy(srcPath, targetPath)
+        finalPath = targetPath
+      }
+    }
+
+    let stat = null
+    try {
+      stat = await fs.stat(finalPath)
+    } catch {
+      stat = null
+    }
+
+    let title = path.basename(baseFilename, ext)
+    let artist = null
+    let album = null
+    let genre = null
+    let bpm = null
+    let key = null
+    let duration = null
+    let bitrate = null
+    let sampleRate = null
+    let artwork = null
+
+    if (mm?.parseFile) {
+      try {
+        const parsed = await mm.parseFile(srcPath)
+        const c = parsed.common || {}
+        title = c.title || title
+        artist = c.artist || null
+        album = c.album || null
+        genre = Array.isArray(c.genre) ? c.genre[0] : c.genre || null
+        bpm = c.bpm ? Number(c.bpm) : null
+        key = c.key || null
+        duration = parsed.format?.duration || null
+        bitrate = parsed.format?.bitrate ? Math.round(parsed.format.bitrate / 1000) : null
+        sampleRate = parsed.format?.sampleRate || null
+
+        if (c.picture?.length) {
+          const pic = c.picture[0]
+          const { nativeImage } = require('electron')
+          let thumbData = pic.data
+          let thumbExt = /png/i.test(pic.format || '') ? '.png' : /webp/i.test(pic.format || '') ? '.webp' : '.jpg'
+          try {
+            const img = nativeImage.createFromBuffer(pic.data)
+            if (img && !img.isEmpty()) {
+              thumbData = img.resize({ width: 64, height: 64 }).toJPEG(82)
+              thumbExt = '.jpg'
+            }
+          } catch {
+            // fallback to original picture buffer
+          }
+          const thumbMod = await loadBackendModule('library/thumbnailCache.js')
+          let artFile
+          if (thumbMod?.ArtworkThumbnailCache) {
+            const thumbCache = new thumbMod.ArtworkThumbnailCache(artworkDir)
+            artFile = await thumbCache.getOrCreateThumbnail({
+              keySource: pic.data,
+              imageBuffer: thumbData,
+              ext: thumbExt,
+            })
+          } else {
+            artFile = path.join(artworkDir, `usb-art-${Date.now()}-${Math.random().toString(36).slice(2, 7)}${thumbExt}`)
+            await fs.writeFile(artFile, thumbData)
+          }
+          artwork = `soundit-media://local?path=${encodeURIComponent(artFile)}`
+        }
+      } catch {
+        // non-fatal metadata read failure
+      }
+    }
+
+    imported.push({
+      id: `local-usb-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      title,
+      artist,
+      album,
+      genre,
+      bpm,
+      key,
+      duration,
+      bitrate,
+      sampleRate,
+      artwork,
+      path: finalPath,
+      filename: path.basename(finalPath),
+      fileSize: stat?.size || null,
+      format: ext.replace('.', '').toUpperCase(),
+      source: copyAudio ? 'usb-copy' : 'usb-link',
+      missing: false,
+      created_at: new Date().toISOString(),
+    })
+  }
+
+  return { success: true, importedCount: imported.length, tracks: imported }
 })
 
 let stopDeviceWatcher = null
@@ -1654,7 +2603,7 @@ ipcMain.handle('open-folder', (_event, folderType) => {
       targetPath = path.join(app.getPath('downloads'), 'SoundItDJ')
       break
     case 'backups':
-      targetPath = path.join(app.getPath('userData'), 'backups')
+      targetPath = path.join(getProfileDir(), 'backups')
       break
     case 'appdata':
     default:
@@ -1666,6 +2615,266 @@ ipcMain.handle('open-folder', (_event, folderType) => {
   return targetPath
 })
 
+ipcMain.handle('open-external', async (_event, targetUrl) => {
+  try {
+    const parsed = new URL(String(targetUrl || ''))
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { success: false, error: 'Unsupported URL scheme' }
+    }
+    await shell.openExternal(parsed.toString())
+    return { success: true }
+  } catch (err) {
+    return { success: false, error: err?.message || 'Invalid URL' }
+  }
+})
+
+// ── Local Cloud Drives (iCloud Drive, Dropbox, Google Drive) & Snapshot Backups ─
+
+function getCloudDriveConfigFile() {
+  return path.join(getProfileDir(), 'cloud-drives.json')
+}
+
+async function loadCloudDriveConfig() {
+  try {
+    const file = getCloudDriveConfigFile()
+    if (await fs.pathExists(file)) return await fs.readJson(file)
+  } catch {
+    // ignore
+  }
+  return {}
+}
+
+async function saveCloudDriveConfig(cfg) {
+  const file = getCloudDriveConfigFile()
+  await fs.ensureDir(path.dirname(file))
+  await fs.writeJson(file, cfg, { spaces: 2 })
+}
+
+async function resolveDefaultCloudPaths() {
+  const home = os.homedir()
+  const candidates = {
+    icloud: [
+      path.join(home, 'Library/Mobile Documents/com~apple~CloudDocs'),
+      path.join(home, 'iCloudDrive'),
+    ],
+    dropbox: [path.join(home, 'Dropbox')],
+    googledrive: [
+      path.join(home, 'Google Drive'),
+      path.join(home, 'My Drive'),
+    ],
+  }
+
+  // Inspect Dropbox info.json if present
+  try {
+    const dbInfoPath = path.join(home, '.dropbox/info.json')
+    if (await fs.pathExists(dbInfoPath)) {
+      const info = await fs.readJson(dbInfoPath)
+      if (info?.personal?.path) candidates.dropbox.unshift(info.personal.path)
+      if (info?.business?.path) candidates.dropbox.unshift(info.business.path)
+    }
+  } catch {
+    // ignore
+  }
+
+  // Inspect macOS CloudStorage providers (Google Drive Desktop, OneDrive, etc.)
+  try {
+    const cloudStorageDir = path.join(home, 'Library/CloudStorage')
+    if (await fs.pathExists(cloudStorageDir)) {
+      const entries = await fs.readdir(cloudStorageDir)
+      for (const entry of entries) {
+        if (/^GoogleDrive/i.test(entry)) {
+          const full = path.join(cloudStorageDir, entry)
+          const myDrive = path.join(full, 'My Drive')
+          candidates.googledrive.unshift((await fs.pathExists(myDrive)) ? myDrive : full)
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const found = {}
+  for (const [id, paths] of Object.entries(candidates)) {
+    found[id] = null
+    for (const p of paths) {
+      if (await fs.pathExists(p)) {
+        found[id] = p
+        break
+      }
+    }
+  }
+  return found
+}
+
+ipcMain.handle('detect-cloud-drives', async () => {
+  const saved = await loadCloudDriveConfig()
+  const detected = await resolveDefaultCloudPaths()
+  const meta = [
+    { id: 'icloud', name: 'Apple iCloud Drive' },
+    { id: 'dropbox', name: 'Dropbox' },
+    { id: 'googledrive', name: 'Google Drive' },
+  ]
+  const drives = []
+  for (const m of meta) {
+    const connectedPath = saved[m.id]?.path || null
+    const detectedPath = detected[m.id] || null
+    const activePath = connectedPath || (detectedPath ? path.join(detectedPath, 'Sound It DJ') : null)
+    const connected = Boolean(connectedPath && (await fs.pathExists(connectedPath)))
+    const snapshotFile = connected ? path.join(connectedPath, 'sounditdj-cloud-snapshot.json') : null
+    const hasSnapshot = Boolean(snapshotFile && (await fs.pathExists(snapshotFile)))
+    drives.push({
+      id: m.id,
+      name: m.name,
+      installed: Boolean(detectedPath),
+      detectedPath,
+      connected,
+      path: connectedPath || activePath,
+      lastSyncedAt: saved[m.id]?.lastSyncedAt || null,
+      hasSnapshot,
+    })
+  }
+  return { drives }
+})
+
+ipcMain.handle('connect-cloud-drive', async (_event, payload = {}) => {
+  const { driveId, customPath = null } = payload
+  if (!['icloud', 'dropbox', 'googledrive'].includes(driveId)) {
+    return { success: false, error: 'Unsupported cloud drive provider' }
+  }
+  const detected = await resolveDefaultCloudPaths()
+  let targetFolder = customPath
+
+  if (!targetFolder && detected[driveId]) {
+    targetFolder = path.join(detected[driveId], 'Sound It DJ')
+  }
+
+  if (!targetFolder) {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: `Select your ${driveId === 'icloud' ? 'iCloud Drive' : driveId === 'dropbox' ? 'Dropbox' : 'Google Drive'} folder`,
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    if (res.canceled || !res.filePaths.length) {
+      return { success: false, cancelled: true }
+    }
+    const chosen = res.filePaths[0]
+    targetFolder = path.basename(chosen) === 'Sound It DJ' ? chosen : path.join(chosen, 'Sound It DJ')
+  }
+
+  await fs.ensureDir(targetFolder)
+  const saved = await loadCloudDriveConfig()
+  saved[driveId] = {
+    ...(saved[driveId] || {}),
+    path: targetFolder,
+    connectedAt: new Date().toISOString(),
+  }
+  await saveCloudDriveConfig(saved)
+  return { success: true, path: targetFolder }
+})
+
+ipcMain.handle('disconnect-cloud-drive', async (_event, driveId) => {
+  const saved = await loadCloudDriveConfig()
+  delete saved[driveId]
+  await saveCloudDriveConfig(saved)
+  return { success: true }
+})
+
+ipcMain.handle('sync-to-cloud-drive', async (_event, payload = {}) => {
+  const { driveId, backupData } = payload
+  const saved = await loadCloudDriveConfig()
+  const folder = saved[driveId]?.path
+  if (!folder) return { success: false, error: 'Cloud drive folder not connected' }
+  await fs.ensureDir(folder)
+  const snapshotPath = path.join(folder, 'sounditdj-cloud-snapshot.json')
+  await fs.writeJson(snapshotPath, backupData, { spaces: 2 })
+  const lastSyncedAt = new Date().toISOString()
+  saved[driveId].lastSyncedAt = lastSyncedAt
+  await saveCloudDriveConfig(saved)
+  return { success: true, path: snapshotPath, lastSyncedAt }
+})
+
+ipcMain.handle('restore-from-cloud-drive', async (_event, driveId) => {
+  const saved = await loadCloudDriveConfig()
+  const folder = saved[driveId]?.path
+  if (!folder) return { success: false, error: 'Cloud drive folder not connected' }
+  const snapshotPath = path.join(folder, 'sounditdj-cloud-snapshot.json')
+  if (!(await fs.pathExists(snapshotPath))) {
+    return { success: false, error: 'No synced snapshot found in this cloud folder yet' }
+  }
+  const backup = await fs.readJson(snapshotPath)
+  return { success: true, backup }
+})
+
+ipcMain.handle('list-local-backups', async () => {
+  const backupsDir = path.join(getProfileDir(), 'backups')
+  await fs.ensureDir(backupsDir)
+  const entries = await fs.readdir(backupsDir, { withFileTypes: true })
+  const items = []
+  for (const e of entries) {
+    if (!e.isFile() || !e.name.endsWith('.json')) continue
+    const full = path.join(backupsDir, e.name)
+    const st = await fs.stat(full).catch(() => null)
+    if (!st) continue
+    items.push({
+      name: e.name,
+      path: full,
+      size: st.size,
+      createdAt: st.mtime.toISOString(),
+    })
+  }
+  items.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+  return { backups: items, folder: backupsDir }
+})
+
+ipcMain.handle('save-backup-snapshot', async (_event, payload = {}) => {
+  const { backupData, promptSaveAs = true } = payload
+  const backupsDir = path.join(getProfileDir(), 'backups')
+  await fs.ensureDir(backupsDir)
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  const fileName = `sounditdj-backup-${stamp}.json`
+  const internalPath = path.join(backupsDir, fileName)
+  await fs.writeJson(internalPath, backupData, { spaces: 2 })
+
+  let exportedPath = null
+  if (promptSaveAs) {
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export Sound It DJ Backup',
+      defaultPath: path.join(app.getPath('downloads'), fileName),
+      filters: [{ name: 'Sound It DJ Backup', extensions: ['json'] }],
+    })
+    if (!res.canceled && res.filePath) {
+      await fs.writeJson(res.filePath, backupData, { spaces: 2 })
+      exportedPath = res.filePath
+    }
+  }
+  return { success: true, internalPath, exportedPath, fileName }
+})
+
+ipcMain.handle('load-backup-snapshot', async (_event, filePath = null) => {
+  let target = filePath
+  if (!target) {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Sound It DJ Backup File',
+      properties: ['openFile'],
+      filters: [{ name: 'Sound It DJ Backup', extensions: ['json'] }],
+    })
+    if (res.canceled || !res.filePaths.length) return { success: false, cancelled: true }
+    target = res.filePaths[0]
+  }
+  if (!(await fs.pathExists(target))) return { success: false, error: 'Backup file not found' }
+  const backup = await fs.readJson(target)
+  return { success: true, backup, filePath: target }
+})
+
+ipcMain.handle('delete-backup-snapshot', async (_event, filePath) => {
+  const backupsDir = path.resolve(getProfileDir(), 'backups')
+  const resolved = path.resolve(String(filePath || ''))
+  if (!resolved.startsWith(backupsDir + path.sep)) {
+    return { success: false, error: 'Refused to delete file outside backups folder' }
+  }
+  await fs.remove(resolved)
+  return { success: true }
+})
+
 ipcMain.handle('get-app-version', () => app.getVersion())
 ipcMain.handle('get-platform', () => process.platform)
 
@@ -1674,4 +2883,371 @@ ipcMain.on('drag-start', (event, filePath) => {
     file: filePath,
     icon: path.join(__dirname, 'build/icon.png'),
   })
+})
+
+// ── Intelligent Duplicate Management & Safe Consolidation ────────────────────
+
+async function discoverLocalDjExternalSources() {
+  const home = os.homedir()
+  const seratoDirs = []
+  const rekordboxXmlPaths = []
+  const rekordboxDbPaths = []
+  const virtualDjXmlPaths = []
+  const engineDbPaths = []
+
+  const seratoCandidates = [path.join(home, 'Music', '_Serato_')]
+  if (process.platform === 'darwin' && (await fs.pathExists('/Volumes'))) {
+    const vols = await fs.readdir('/Volumes').catch(() => [])
+    for (const v of vols) {
+      seratoCandidates.push(path.join('/Volumes', v, '_Serato_'))
+    }
+  }
+  for (const s of seratoCandidates) {
+    if (await fs.pathExists(s)) seratoDirs.push(s)
+  }
+
+  for (const p of [
+    path.join(home, 'Documents', 'rekordbox', 'rekordbox.xml'),
+    path.join(home, 'Music', 'PioneerDJ', 'rekordbox', 'rekordbox.xml'),
+    path.join(home, 'Desktop', 'rekordbox.xml'),
+  ]) {
+    if (await fs.pathExists(p)) rekordboxXmlPaths.push(p)
+  }
+
+  for (const p of [
+    path.join(home, 'Library', 'Pioneer', 'rekordbox', 'master.db'),
+    path.join(home, 'AppData', 'Roaming', 'Pioneer', 'rekordbox', 'master.db'),
+  ]) {
+    if (await fs.pathExists(p)) rekordboxDbPaths.push(p)
+  }
+
+  for (const p of [
+    path.join(home, 'Documents', 'VirtualDJ', 'database.xml'),
+    path.join(home, 'Library', 'Application Support', 'VirtualDJ', 'database.xml'),
+  ]) {
+    if (await fs.pathExists(p)) virtualDjXmlPaths.push(p)
+  }
+
+  for (const p of [
+    path.join(home, 'Music', 'Engine Library', 'Database2', 'm.db'),
+  ]) {
+    if (await fs.pathExists(p)) engineDbPaths.push(p)
+  }
+
+  return { seratoDirs, rekordboxXmlPaths, rekordboxDbPaths, virtualDjXmlPaths, engineDbPaths }
+}
+
+function getConsolidationMetaPath() {
+  return path.join(getProfileDir(), 'sounditdj-consolidation.json')
+}
+
+async function readConsolidationMeta() {
+  const metaPath = getConsolidationMetaPath()
+  if (await fs.pathExists(metaPath)) {
+    return await fs.readJson(metaPath).catch(() => ({ jobs: [] }))
+  }
+  return { jobs: [] }
+}
+
+async function writeConsolidationMeta(data) {
+  const metaPath = getConsolidationMetaPath()
+  await fs.ensureDir(path.dirname(metaPath))
+  await fs.writeJson(metaPath, data, { spaces: 2 })
+}
+
+function getLocalLibraryPath() {
+  return getLocalLibraryFile()
+}
+
+async function readLocalLibrarySafe() {
+  try {
+    const file = getLocalLibraryFile()
+    if (!(await fs.pathExists(file))) {
+      return { tracks: [], playlists: [], folders: [] }
+    }
+    const data = await fs.readJson(file)
+    return {
+      tracks: Array.isArray(data?.tracks) ? data.tracks : [],
+      playlists: Array.isArray(data?.playlists) ? data.playlists : [],
+      folders: Array.isArray(data?.folders) ? data.folders : [],
+    }
+  } catch {
+    return { tracks: [], playlists: [], folders: [] }
+  }
+}
+
+ipcMain.handle('scan-duplicates-local', async (_event, payload = {}) => {
+  const guard = requireElectronEntitlement()
+  if (!guard.ok) throw new Error(guard.error)
+  const dupMod = await loadBackendModule('library/duplicates.js')
+  if (!dupMod) throw new Error('Duplicate detection module unavailable')
+
+  const lib = await readLocalLibrarySafe()
+  const detectedExternal = await discoverLocalDjExternalSources()
+  const externalSources = payload.externalSources || detectedExternal
+
+  return await dupMod.detectDuplicateGroups({
+    tracks: payload.tracks || lib.tracks || [],
+    playlists: payload.playlists || lib.playlists || [],
+    externalSources,
+    computeHashes: payload.computeHashes !== false,
+    computeFingerprints: payload.computeFingerprints !== false,
+  })
+})
+
+ipcMain.handle('preview-consolidation-local', async (_event, payload = {}) => {
+  const guard = requireElectronEntitlement()
+  if (!guard.ok) throw new Error(guard.error)
+  const consMod = await loadBackendModule('library/duplicateConsolidation.js')
+  if (!consMod) throw new Error('Duplicate consolidation module unavailable')
+  return await consMod.previewConsolidation(payload)
+})
+
+ipcMain.handle('consolidate-duplicates-local', async (_event, payload = {}) => {
+  const guard = requireElectronEntitlement()
+  if (!guard.ok) throw new Error(guard.error)
+  const consMod = await loadBackendModule('library/duplicateConsolidation.js')
+  if (!consMod) throw new Error('Duplicate consolidation module unavailable')
+
+  const lib = await readLocalLibrarySafe()
+  const quarantineRoot = path.join(getProfileDir(), 'quarantine')
+  const backupRoot = path.join(getProfileDir(), 'consolidation-backups')
+  await fs.ensureDir(quarantineRoot)
+  await fs.ensureDir(backupRoot)
+
+  const { report, nextLibrary } = await consMod.executeConsolidation({
+    ...payload,
+    quarantineRoot,
+    backupRoot,
+    librarySnapshot: lib,
+  })
+
+  if (nextLibrary) {
+    await fs.writeJson(getLocalLibraryPath(), nextLibrary, { spaces: 2 })
+  }
+
+  const meta = await readConsolidationMeta()
+  meta.jobs = [report, ...(meta.jobs || [])].slice(0, 50)
+  await writeConsolidationMeta(meta)
+
+  return { success: report.status !== 'failed', report, nextLibrary }
+})
+
+ipcMain.handle('undo-consolidation-local', async (_event, jobId) => {
+  const guard = requireElectronEntitlement()
+  if (!guard.ok) throw new Error(guard.error)
+  const consMod = await loadBackendModule('library/duplicateConsolidation.js')
+  if (!consMod) throw new Error('Duplicate consolidation module unavailable')
+
+  const meta = await readConsolidationMeta()
+  const report = (meta.jobs || []).find((j) => j.jobId === jobId)
+  if (!report) throw new Error('Consolidation job not found')
+
+  const res = await consMod.undoConsolidation({ report })
+  if (res.restoredLibrary) {
+    await fs.writeJson(getLocalLibraryPath(), res.restoredLibrary, { spaces: 2 })
+  }
+  report.status = 'undone'
+  await writeConsolidationMeta(meta)
+  return res
+})
+
+ipcMain.handle('get-quarantine-local', async () => {
+  const meta = await readConsolidationMeta()
+  const jobs = meta.jobs || []
+  const entries = jobs.flatMap((j) => j.quarantined || [])
+  const pending = jobs.flatMap((j) => j.pendingOffline || []).filter((p) => p.status === 'pending_offline')
+  return { jobs, entries, pending }
+})
+
+ipcMain.handle('purge-quarantine-local', async (_event, payload = {}) => {
+  const consMod = await loadBackendModule('library/duplicateConsolidation.js')
+  if (!consMod) throw new Error('Duplicate consolidation module unavailable')
+
+  const meta = await readConsolidationMeta()
+  const report = (meta.jobs || []).find((j) => j.jobId === payload.jobId)
+  if (!report) throw new Error('Consolidation job not found')
+
+  const res = await consMod.purgeQuarantineJob({ report, force: Boolean(payload.force) })
+  await writeConsolidationMeta(meta)
+  return res
+})
+
+// ── Native Audio PCM Decoder (bypasses Electron 28 Chromium decodeAudioData crash) ──
+
+function parseWavPcmBuffer(buf) {
+  if (!buf || buf.length < 44) throw new Error('Invalid WAV buffer')
+  if (buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WAVE') {
+    throw new Error('Not a valid RIFF/WAVE file')
+  }
+  let offset = 12
+  let audioFormat = 1
+  let channels = 1
+  let sampleRate = 44100
+  let bitsPerSample = 16
+  let dataStart = -1
+  let dataSize = 0
+
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.subarray(offset, offset + 4).toString('ascii')
+    const chunkSize = buf.readUInt32LE(offset + 4)
+    const bodyStart = offset + 8
+    if (chunkId === 'fmt ' && bodyStart + 16 <= buf.length) {
+      audioFormat = buf.readUInt16LE(bodyStart)
+      channels = Math.max(1, buf.readUInt16LE(bodyStart + 2))
+      sampleRate = buf.readUInt32LE(bodyStart + 4) || 44100
+      bitsPerSample = buf.readUInt16LE(bodyStart + 14) || 16
+    } else if (chunkId === 'data') {
+      dataStart = bodyStart
+      dataSize = Math.min(chunkSize, buf.length - bodyStart)
+      break
+    }
+    offset = bodyStart + chunkSize + (chunkSize % 2)
+  }
+
+  if (dataStart < 0 || dataSize <= 0) throw new Error('WAV data chunk not found')
+  const bytesPerSample = Math.max(1, bitsPerSample >> 3)
+  const totalFrames = Math.floor(dataSize / (bytesPerSample * channels))
+  const mono = new Float32Array(totalFrames)
+
+  for (let i = 0; i < totalFrames; i += 1) {
+    let sum = 0
+    for (let ch = 0; ch < channels; ch += 1) {
+      const pos = dataStart + (i * channels + ch) * bytesPerSample
+      if (pos + bytesPerSample > buf.length) break
+      if (audioFormat === 3 && bitsPerSample === 32) {
+        sum += buf.readFloatLE(pos)
+      } else if (bitsPerSample === 16) {
+        sum += buf.readInt16LE(pos) / 32768
+      } else if (bitsPerSample === 24) {
+        const b0 = buf[pos]
+        const b1 = buf[pos + 1]
+        const b2 = buf[pos + 2]
+        const val = (b0 | (b1 << 8) | ((b2 << 24) >> 8))
+        sum += val / 8388608
+      } else if (bitsPerSample === 32) {
+        sum += buf.readInt32LE(pos) / 2147483648
+      } else {
+        sum += (buf[pos] - 128) / 128
+      }
+    }
+    mono[i] = sum / channels
+  }
+
+  return {
+    sampleRate,
+    duration: sampleRate > 0 ? totalFrames / sampleRate : 0,
+    pcm: mono,
+  }
+}
+
+async function getLocalAnalysisCache() {
+  if (!localAnalysisCacheInstance) {
+    const mod = await loadBackendModule('library/analysisCache.js')
+    if (mod?.LocalAnalysisCache) {
+      localAnalysisCacheInstance = new mod.LocalAnalysisCache(
+        path.join(getProfileDir(), 'sounditdj-analysis-cache.json')
+      )
+    }
+  }
+  return localAnalysisCacheInstance
+}
+
+ipcMain.handle('lookup-analysis-cache', async (_event, tracks = []) => {
+  try {
+    const cache = await getLocalAnalysisCache()
+    if (!cache) return {}
+    return await cache.lookupBatch(Array.isArray(tracks) ? tracks : [])
+  } catch {
+    return {}
+  }
+})
+
+ipcMain.handle('save-analysis-cache', async (_event, entries = []) => {
+  try {
+    const cache = await getLocalAnalysisCache()
+    if (!cache) return { updated: 0 }
+    const updated = await cache.upsertBatch(Array.isArray(entries) ? entries : [])
+    return { updated }
+  } catch (err) {
+    return { updated: 0, error: err.message }
+  }
+})
+
+ipcMain.handle('decode-audio-local', async (_event, payload = {}) => {
+  try {
+    let filePath = payload?.path || ''
+    if (!filePath && payload?.url && String(payload.url).startsWith('soundit-media://')) {
+      try {
+        filePath = new URL(payload.url).searchParams.get('path') || ''
+      } catch {
+        filePath = ''
+      }
+    }
+    if (!filePath || !(await fs.pathExists(filePath))) {
+      return { ok: false, error: 'Audio file not found on disk' }
+    }
+
+    const ext = path.extname(filePath).toLowerCase()
+    if (ext === '.wav') {
+      const wavBuf = await fs.readFile(filePath)
+      const parsed = parseWavPcmBuffer(wavBuf)
+      return { ok: true, ...parsed }
+    }
+
+    const { execFile } = require('child_process')
+    const execAsync = (cmd, args) => new Promise((resolve, reject) => {
+      execFile(cmd, args, { timeout: 60000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+        if (err) reject(new Error(stderr || err.message))
+        else resolve(stdout)
+      })
+    })
+
+    if (process.platform === 'darwin') {
+      const tmpWav = path.join(os.tmpdir(), `sidj-pcm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.wav`)
+      try {
+        await execAsync('/usr/bin/afconvert', [
+          filePath,
+          '-o', tmpWav,
+          '-f', 'WAVE',
+          '-d', 'LEF32@22050',
+          '-c', '1',
+          '--mix',
+        ])
+        const wavBuf = await fs.readFile(tmpWav)
+        const parsed = parseWavPcmBuffer(wavBuf)
+        // Downsample long sets (>15 min) so IPC transfer remains lightweight
+        const maxSamples = 22050 * 900
+        if (parsed.pcm.length > maxSamples) {
+          const factor = Math.ceil(parsed.pcm.length / maxSamples)
+          const reduced = new Float32Array(Math.floor(parsed.pcm.length / factor))
+          for (let i = 0; i < reduced.length; i += 1) {
+            reduced[i] = parsed.pcm[i * factor]
+          }
+          return {
+            ok: true,
+            sampleRate: Math.round(parsed.sampleRate / factor),
+            duration: parsed.duration,
+            pcm: reduced,
+          }
+        }
+        return { ok: true, ...parsed }
+      } finally {
+        await fs.remove(tmpWav).catch(() => {})
+      }
+    }
+
+    // Fallback for Windows / Linux if ffmpeg is on PATH
+    const ffmpegCmd = process.env.FFMPEG_PATH || 'ffmpeg'
+    const tmpWav = path.join(os.tmpdir(), `sidj-pcm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.wav`)
+    try {
+      await execAsync(ffmpegCmd, ['-y', '-i', filePath, '-ac', '1', '-ar', '22050', '-c:a', 'pcm_f32le', tmpWav])
+      const wavBuf = await fs.readFile(tmpWav)
+      return { ok: true, ...parseWavPcmBuffer(wavBuf) }
+    } finally {
+      await fs.remove(tmpWav).catch(() => {})
+    }
+  } catch (err) {
+    return { ok: false, error: err.message || 'PCM decode failed' }
+  }
 })

@@ -1,7 +1,14 @@
 import { execFile } from 'child_process'
+import crypto from 'crypto'
 import path from 'path'
 import fs from 'fs-extra'
-import plist from 'plist'
+import { parseRekordboxPdbLibrary } from './formats/index.js'
+import { loadSeratoLibrary } from './formats/serato.js'
+import { buildPdb, preparePdb, validatePdb } from './pioneer/pdb.js'
+
+function makeUsbTrackId(uniqueKey) {
+  return `usb-${crypto.createHash('sha1').update(String(uniqueKey || '')).digest('hex').slice(0, 24)}`
+}
 
 function exec(command, args = [], options = {}) {
   return new Promise((resolve, reject) => {
@@ -15,6 +22,33 @@ function exec(command, args = [], options = {}) {
       }
     })
   })
+}
+
+export function isInternalSystemVolume({ mountPoint = '', volumeName = '', platform = process.platform, isInternal = false } = {}) {
+  const mp = String(mountPoint || '').trim()
+  const name = String(volumeName || '').trim()
+  if (!mp) return true
+  if (isInternal === true) return true
+
+  if (platform === 'darwin') {
+    if (!mp.startsWith('/Volumes/')) return true
+    if (mp === '/' || mp.startsWith('/System') || mp.startsWith('/private')) return true
+    if (/Cryptex|com\.apple|Recovery|Preboot|Macintosh HD|macOS|System|iSCPreboot|Hardware|VM/i.test(name)) return true
+    if (/Cryptex|com\.apple|Recovery|Preboot/i.test(mp)) return true
+    return false
+  }
+
+  if (platform === 'win32') {
+    const sysDrive = String(process.env.SystemDrive || 'C:').replace(/\\+$/, '').toUpperCase()
+    const drivePrefix = mp.replace(/\\+$/, '').toUpperCase()
+    if (drivePrefix === 'C:' || drivePrefix === sysDrive) return true
+    if (/System Reserved|Recovery|EFI/i.test(name)) return true
+    return false
+  }
+
+  // Linux / other POSIX
+  if (mp === '/' || mp.startsWith('/boot') || mp.startsWith('/proc') || mp.startsWith('/sys')) return true
+  return false
 }
 
 export function formatBytes(bytes) {
@@ -54,6 +88,7 @@ export async function listDevices(options = {}) {
 }
 
 async function listMacDevices() {
+  const { default: plist } = await import('plist')
   let list = { AllDisksAndPartitions: [] }
   try {
     const { stdout } = await exec('diskutil', ['list', '-plist', 'external'])
@@ -90,16 +125,13 @@ async function listMacDevices() {
       const mountPoint = partition.MountPoint || info.MountPoint || null
       if (!mountPoint) continue
 
-      // CRITICAL: Filter out Mac internal disks and synthetic/system volumes.
-      // Removable external DJ volumes on macOS must be mounted under /Volumes/
-      if (!mountPoint.startsWith('/Volumes/')) continue
-      if (mountPoint === '/' || mountPoint.startsWith('/System') || mountPoint.startsWith('/private')) continue
-      if (info.Internal === true || diskInfo.Internal === true) continue
-
       const volumeName = info.VolumeName || partition.VolumeName || info.MediaName || info.DeviceNode || 'USB Device'
-      // Exclude Cryptex, Recovery, Preboot, Macintosh HD, macOS System volumes
-      if (/Cryptex|com\.apple|Recovery|Preboot|Macintosh HD|macOS|System|iSCPreboot|Hardware|VM/i.test(volumeName)) continue
-      if (/Cryptex|com\.apple|Recovery|Preboot/i.test(mountPoint)) continue
+      if (isInternalSystemVolume({
+        mountPoint,
+        volumeName,
+        platform: 'darwin',
+        isInternal: info.Internal === true || diskInfo.Internal === true,
+      })) continue
 
       const isUSB = /USB/i.test(String(info.BusProtocol || diskInfo.BusProtocol || '')) ||
                     /USB/i.test(String(info.MediaType || '')) ||
@@ -138,6 +170,7 @@ async function listWindowsDevices() {
   for (const row of rows) {
     const mountPoint = row.DeviceID ? `${row.DeviceID}\\` : null
     if (!mountPoint) continue
+    if (isInternalSystemVolume({ mountPoint, volumeName: row.VolumeName || '', platform: 'win32' })) continue
     const isUSB = await isWindowsUsbDrive(row.DeviceID)
     if (!isUSB && Number(row.DriveType) !== 2) continue
     devices.push({
@@ -159,30 +192,39 @@ async function listWindowsDevices() {
 
 async function isWindowsUsbDrive(driveLetter) {
   try {
+    const cleanLetter = String(driveLetter || '').replace(/[^A-Za-z]/g, '')
+    if (!cleanLetter) return false
     const script = [
-      `$disk = Get-CimInstance Win32_LogicalDiskToPartition | Where-Object { $_.Dependent -like '*${driveLetter}*' }`,
+      `$disk = Get-CimInstance Win32_LogicalDiskToPartition | Where-Object { $_.Dependent -like '*${cleanLetter}:*' }`,
       '$disk | ForEach-Object { $_.Antecedent } | ConvertTo-Json -Compress',
     ].join('; ')
     const { stdout } = await exec('powershell.exe', ['-NoProfile', '-Command', script])
     return /USB/i.test(stdout)
   } catch {
-    return true
+    return false
   }
 }
 
 async function listLinuxDevices() {
-  const { stdout } = await exec('lsblk', ['--json', '--bytes', '-o', 'NAME,LABEL,SIZE,FSTYPE,MOUNTPOINT,TRAN,REMOVABLE,MODEL,SERIAL'])
+  const { stdout } = await exec('lsblk', ['--json', '--bytes', '-o', 'NAME,LABEL,SIZE,FSTYPE,MOUNTPOINT,TRAN,RM,HOTPLUG,MODEL,SERIAL'])
   const parsed = JSON.parse(stdout)
   const devices = []
   const walk = (nodes, parent = null) => {
     for (const node of nodes || []) {
       const mountPoint = node.mountpoint || node.mountpoints?.[0] || null
-      const isUSB = String(node.tran || '').toLowerCase() === 'usb' || Number(node.rm) === 1
-      if (mountPoint && isUSB) {
+      const bus = node.tran || parent?.tran || ''
+      const rmFlag = node.rm ?? node.removable ?? parent?.rm ?? parent?.removable
+      const hotplugFlag = node.hotplug ?? parent?.hotplug
+      const isUSB = String(bus).toLowerCase() === 'usb'
+        || Boolean(Number(rmFlag))
+        || rmFlag === true
+        || Boolean(Number(hotplugFlag))
+        || hotplugFlag === true
+      if (mountPoint && isUSB && mountPoint !== '/' && !mountPoint.startsWith('/boot')) {
         devices.push({
           id: node.name,
           device: `/dev/${node.name}`,
-          name: node.label || node.model || node.name,
+          name: node.label || node.model || parent?.model || node.name,
           model: node.model || parent?.model || null,
           serial: node.serial || parent?.serial || null,
           mountPoint,
@@ -190,12 +232,19 @@ async function listLinuxDevices() {
           filesystem: node.fstype || null,
           removable: true,
           isUSB: true,
-          bus: node.tran || null,
+          bus: bus || null,
           status: 'mounted',
           platform: 'linux',
         })
       }
-      walk(node.children, node)
+      walk(node.children, {
+        ...node,
+        tran: bus || parent?.tran || null,
+        rm: rmFlag ?? parent?.rm ?? null,
+        hotplug: hotplugFlag ?? parent?.hotplug ?? null,
+        model: node.model || parent?.model || null,
+        serial: node.serial || parent?.serial || null,
+      })
     }
   }
   walk(parsed.blockdevices)
@@ -217,8 +266,11 @@ export async function inspectDeviceLibrary(mountPoint) {
   const markers = []
   const checks = [
     { type: 'rekordbox-usb', path: path.join(mountPoint, 'PIONEER', 'rekordbox', 'export.pdb') },
+    { type: 'rekordbox-usb', path: path.join(mountPoint, '.PIONEER', 'rekordbox', 'export.pdb') },
     { type: 'rekordbox-usb', path: path.join(mountPoint, 'PIONEER', 'rekordbox', 'exportExt.pdb') },
+    { type: 'rekordbox-usb', path: path.join(mountPoint, '.PIONEER', 'rekordbox', 'exportExt.pdb') },
     { type: 'rekordbox-usb', path: path.join(mountPoint, 'PIONEER', 'rekordbox', 'rekordbox.xml') },
+    { type: 'rekordbox-usb', path: path.join(mountPoint, '.PIONEER', 'rekordbox', 'rekordbox.xml') },
     { type: 'serato', path: path.join(mountPoint, '_Serato_', 'database V2') },
     { type: 'serato', path: path.join(mountPoint, '_Serato_', 'Subcrates') },
     { type: 'engine-dj', path: path.join(mountPoint, 'Engine Library', 'Database2', 'm.db') },
@@ -347,7 +399,7 @@ export async function browseDeviceTracks(mountPoint, relativePath = '') {
   }
 
   const tracks = []
-  const maxTracks = 1500
+  const maxTracks = 10000
   const audioExtensions = new Set(['.mp3', '.wav', '.flac', '.aiff', '.aif', '.m4a', '.aac', '.ogg'])
 
   async function scan(dir, depth = 0) {
@@ -387,7 +439,7 @@ export async function browseDeviceTracks(mountPoint, relativePath = '') {
           }
 
           tracks.push({
-            id: `usb-${Buffer.from(fullPath).toString('base64url').slice(0, 36)}`,
+            id: makeUsbTrackId(fullPath),
             sourceId: fullPath,
             title,
             artist,
@@ -412,6 +464,204 @@ export async function browseDeviceTracks(mountPoint, relativePath = '') {
 
   await scan(target)
   return tracks
+}
+
+/**
+ * Load a connected USB device's full DJ library (tracks + playlists/folders).
+ * Prefers Rekordbox export.pdb (PIONEER or .PIONEER) or Serato crates so DJs see
+ * their exact playlist hierarchy, BPM, key, and metadata; falls back to folder scan.
+ */
+export async function browseDeviceLibrary(mountPoint) {
+  const root = path.resolve(mountPoint)
+  const pdbCandidates = [
+    path.join(root, 'PIONEER', 'rekordbox', 'export.pdb'),
+    path.join(root, '.PIONEER', 'rekordbox', 'export.pdb'),
+  ]
+
+  let parsedLibrary = null
+  let detectedFormat = 'folder'
+
+  for (const pdbPath of pdbCandidates) {
+    if (await fs.pathExists(pdbPath)) {
+      try {
+        const buffer = await fs.readFile(pdbPath)
+        parsedLibrary = parseRekordboxPdbLibrary(buffer, root)
+        detectedFormat = 'rekordbox-usb'
+        break
+      } catch (err) {
+        console.warn('Failed to parse Rekordbox PDB on USB:', err.message)
+      }
+    }
+  }
+
+  if (!parsedLibrary) {
+    const seratoDir = path.join(root, '_Serato_')
+    if (await fs.pathExists(seratoDir)) {
+      try {
+        parsedLibrary = await loadSeratoLibrary(seratoDir, { rootDir: root })
+        detectedFormat = 'serato'
+      } catch (err) {
+        console.warn('Failed to parse Serato library on USB:', err.message)
+      }
+    }
+  }
+
+  if (parsedLibrary && Array.isArray(parsedLibrary.tracks) && parsedLibrary.tracks.length > 0) {
+    const sourceIdToTrackId = new Map()
+    const seenIds = new Set()
+    const tracks = []
+
+    for (let i = 0; i < parsedLibrary.tracks.length; i += 1) {
+      const t = parsedLibrary.tracks[i]
+      const rawPath = t.path || ''
+      let id = makeUsbTrackId(rawPath || t.sourceId || `${root}-${i}`)
+      if (seenIds.has(id)) {
+        id = makeUsbTrackId(`${rawPath || t.sourceId || root}#${i}`)
+      }
+      seenIds.add(id)
+
+      if (t.sourceId) sourceIdToTrackId.set(String(t.sourceId), id)
+      if (t.id) sourceIdToTrackId.set(String(t.id), id)
+
+      const ext = path.extname(rawPath || t.filename || '').toLowerCase()
+      tracks.push({
+        id,
+        sourceId: t.sourceId || rawPath || id,
+        title: t.title || path.basename(rawPath || t.filename || `Track ${i + 1}`, ext),
+        artist: t.artist || 'Unknown Artist',
+        album: t.album || (rawPath ? path.basename(path.dirname(rawPath)) : ''),
+        genre: t.genre || '',
+        year: t.year || null,
+        duration: Number(t.duration) || 0,
+        bpm: t.bpm ? Number(t.bpm) : null,
+        key: t.key || null,
+        rating: Number(t.rating) || 0,
+        play_count: Number(t.playCount || t.play_count) || 0,
+        comment: t.comment || '',
+        color: t.color || null,
+        path: rawPath,
+        relativePath: rawPath && rawPath.startsWith(root) ? path.relative(root, rawPath) : (t.sourceMeta?.usbPath || rawPath),
+        filename: t.filename || (rawPath ? path.basename(rawPath) : ''),
+        fileSize: Number(t.fileSize) || 0,
+        format: (ext ? ext.replace('.', '') : 'AUDIO').toUpperCase(),
+        isUsbTrack: true,
+        usbMountPoint: root,
+        createdAt: t.dateAdded || new Date().toISOString(),
+        sourceMeta: t.sourceMeta || null,
+      })
+    }
+
+    const playlists = (parsedLibrary.playlists || []).map((pl) => {
+      const rawRefs = Array.isArray(pl.trackIds) && pl.trackIds.length
+        ? pl.trackIds
+        : (pl.sourceTrackRefs || [])
+      const mappedTrackIds = rawRefs
+        .map((ref) => sourceIdToTrackId.get(String(ref)))
+        .filter(Boolean)
+      return {
+        id: String(pl.sourceId || pl.id),
+        name: pl.name || (pl.isFolder ? 'Folder' : 'Playlist'),
+        isFolder: Boolean(pl.isFolder),
+        parentId: pl.parentId ? String(pl.parentId) : null,
+        trackIds: mappedTrackIds,
+        trackCount: mappedTrackIds.length,
+        isUsbPlaylist: true,
+      }
+    })
+
+    return {
+      tracks,
+      playlists,
+      format: detectedFormat,
+    }
+  }
+
+  const fallbackTracks = await browseDeviceTracks(root)
+  return {
+    tracks: fallbackTracks,
+    playlists: [],
+    format: 'folder',
+  }
+}
+
+/**
+ * Persist updated playlists/folders onto a USB drive's Rekordbox export.pdb
+ * while preserving all existing tracks and analysis paths.
+ */
+export async function saveDevicePlaylists(mountPoint, playlists = [], clientTracks = []) {
+  const root = path.resolve(mountPoint)
+  const standardPdbPath = path.join(root, 'PIONEER', 'rekordbox', 'export.pdb')
+  const dotPdbPath = path.join(root, '.PIONEER', 'rekordbox', 'export.pdb')
+  const existingPdbPath = (await fs.pathExists(standardPdbPath))
+    ? standardPdbPath
+    : (await fs.pathExists(dotPdbPath))
+    ? dotPdbPath
+    : null
+  const targetPdbPath = existingPdbPath || standardPdbPath
+
+  let baseTracks = []
+  const mediaPaths = new Map()
+  const analysisPaths = new Map()
+  const clientToSourceId = new Map()
+
+  if (existingPdbPath) {
+    const existingBuf = await fs.readFile(existingPdbPath)
+    const existingLib = parseRekordboxPdbLibrary(existingBuf, root)
+    baseTracks = existingLib.tracks || []
+    for (let i = 0; i < baseTracks.length; i += 1) {
+      const t = baseTracks[i]
+      const rawPath = t.path || ''
+      const usbId = makeUsbTrackId(rawPath || t.sourceId || `${root}-${i}`)
+      const sid = String(t.sourceId || t.id)
+      clientToSourceId.set(usbId, sid)
+      clientToSourceId.set(sid, sid)
+      if (t.sourceMeta?.usbPath) mediaPaths.set(sid, t.sourceMeta.usbPath)
+      if (t.sourceMeta?.analysisPath) analysisPaths.set(sid, t.sourceMeta.analysisPath)
+    }
+  } else {
+    baseTracks = (clientTracks || []).map((t) => {
+      const sid = String(t.sourceId || t.id)
+      clientToSourceId.set(String(t.id), sid)
+      const rel = t.relativePath ? `/${String(t.relativePath).replace(/^\/+/, '').replace(/\\/g, '/')}` : `/Contents/${path.basename(t.path || t.filename || 'track.mp3')}`
+      mediaPaths.set(sid, rel)
+      return { ...t, sourceId: sid, id: sid }
+    })
+  }
+
+  const normalizedPlaylists = (playlists || []).map((pl) => ({
+    sourceId: String(pl.id),
+    id: String(pl.id),
+    name: pl.name || (pl.isFolder ? 'Folder' : 'Playlist'),
+    isFolder: Boolean(pl.isFolder),
+    parentId: pl.parentId ? String(pl.parentId) : null,
+    trackIds: (pl.trackIds || [])
+      .map((id) => clientToSourceId.get(String(id)) || String(id))
+      .filter(Boolean),
+    children: [],
+  }))
+
+  const prepared = preparePdb(
+    { source: 'rekordbox-usb', tracks: baseTracks, playlists: normalizedPlaylists },
+    {
+      mediaPathForTrack: (track) => {
+        const sid = String(track.sourceId || track.id)
+        return mediaPaths.get(sid) || track.sourceMeta?.usbPath || `/Contents/${path.basename(track.path || track.filename || 'track.mp3')}`
+      },
+      analysisPathForTrack: (track) => {
+        const sid = String(track.sourceId || track.id)
+        return analysisPaths.get(sid) || track.sourceMeta?.analysisPath || ''
+      },
+    }
+  )
+
+  const pdb = buildPdb(prepared).buffer
+  const validation = validatePdb(pdb)
+  if (!validation.ok) {
+    throw new Error(`PDB validation failed: ${(validation.issues || []).join('; ')}`)
+  }
+  await fs.ensureDir(path.dirname(targetPdbPath))
+  await fs.writeFile(targetPdbPath, pdb)
+  return { success: true, path: targetPdbPath, playlistsCount: normalizedPlaylists.length }
 }
 
 export async function getDevice(identifier) {

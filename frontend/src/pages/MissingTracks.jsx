@@ -17,6 +17,7 @@ export default function MissingTracks() {
   const {
     tracks,
     deleteTrack,
+    deleteTracksBatch,
     fetchMissingFiles,
     relocateMissingFromFolder,
   } = useLibraryStore()
@@ -99,9 +100,7 @@ export default function MissingTracks() {
   const handleDeleteAll = async () => {
     if (!missingTracks.length) return
     if (!window.confirm(`Remove all ${missingTracks.length} missing tracks from your library?`)) return
-    for (const track of missingTracks) {
-      await deleteTrack(track.id)
-    }
+    await deleteTracksBatch(missingTracks.map((t) => t.id))
     toast.success(`Removed ${missingTracks.length} missing tracks`)
   }
 

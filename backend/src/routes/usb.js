@@ -2,9 +2,12 @@ import path from 'path'
 import fs from 'fs-extra'
 import express from 'express'
 import { v4 as uuidv4 } from 'uuid'
-import drivelist from 'drivelist'
+import { getDevice, listDevices } from '../library/devices.js'
+import { buildPdb, preparePdb } from '../library/pioneer/pdb.js'
+import { analysisPathForMediaPath, buildAnlzDat, buildAnlzExt } from '../library/pioneer/anlz.js'
 
 import { ValidationError, assertArray, assertEnum, assertString, assertUUID, sendValidationError } from '../security/validation.js'
+import { sanitizeCsvCell } from '../lib/adminAudit.js'
 
 const router = express.Router()
 
@@ -12,21 +15,7 @@ const activeJobs = new Map()
 
 router.get('/devices', async (req, res) => {
   try {
-    const drives = await drivelist.list()
-    const devices = drives
-      .filter(drive => drive.isUSB || drive.isRemovable)
-      .map((drive, index) => ({
-        id: drive.device || `usb${index}`,
-        name: drive.description || drive.model || 'Unknown USB Device',
-        size: formatBytes(drive.size || 0),
-        free: 'Unknown', // drivelist doesn't provide free space
-        mountPoint: drive.mountpoints[0]?.path || null,
-        vendor: drive.enumerator || null,
-        model: drive.model || null,
-        isRemovable: drive.isRemovable,
-        isUSB: drive.isUSB
-      }))
-
+    const devices = await listDevices()
     res.json({ devices })
   } catch (error) {
     console.error('Devices error:', error)
@@ -94,17 +83,13 @@ async function exportToUSB(jobId, db, uploadsDir) {
     // ─── Stage 1: Find USB device ───────────────────────────────────────────
     updateJob(jobId, { stage: 'preparing', progress: 5 })
 
-    const drives = await drivelist.list()
-    const drive = drives.find(d => d.device === job.deviceId || d.mountpoints.some(m => m.path === job.deviceId))
+    const drive = await getDevice(job.deviceId)
 
-    if (!drive) {
-      throw new Error(`USB device "${job.deviceId}" not found. Ensure it is plugged in and mounted.`)
+    if (!drive || !drive.mountPoint) {
+      throw new Error(`USB device "${job.deviceId}" not found or has no mount point. Ensure it is plugged in and mounted.`)
     }
 
-    mountPoint = drive.mountpoints[0]?.path
-    if (!mountPoint) {
-      throw new Error('USB device has no mount point. Ensure it is formatted and mounted.')
-    }
+    mountPoint = drive.mountPoint
 
     // Verify writable
     try {
@@ -339,7 +324,48 @@ function sanitizeDirName(name) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 async function writePioneerMetadata(exportDir, playlists, tracks, format) {
-  // Write rekordbox XML (can be imported into rekordbox software)
+  // Write Pioneer ANLZ + export.pdb for real CDJ/XDJ hardware recognition
+  const normalizedTracks = tracks.map((track) => {
+    const mediaPath = `/${String(track.usbRelativePath || track.filename || '').replace(/^\/+/, '').replace(/\\/g, '/')}`
+    const analysisPath = analysisPathForMediaPath(mediaPath)
+    return {
+      ...track,
+      sourceId: track.id,
+      usbMediaPath: mediaPath,
+      usbAnalysisPath: analysisPath,
+    }
+  })
+
+  for (const track of normalizedTracks) {
+    const dat = buildAnlzDat(track, track.usbMediaPath)
+    const ext = buildAnlzExt(track, track.usbMediaPath)
+    const anlzDir = path.join(exportDir, track.usbAnalysisPath.split('/').slice(0, -1).join(path.sep))
+    await fs.ensureDir(anlzDir)
+    await fs.writeFile(path.join(anlzDir, 'ANLZ0000.DAT'), dat)
+    await fs.writeFile(path.join(anlzDir, 'ANLZ0000.EXT'), ext)
+  }
+
+  const normalizedPlaylists = playlists.map((pl) => ({
+    id: pl.id,
+    sourceId: pl.id,
+    name: pl.name,
+    isFolder: false,
+    trackIds: (pl.tracks || []).map((t) => t.id),
+  }))
+
+  const prepared = preparePdb(
+    { tracks: normalizedTracks, playlists: normalizedPlaylists },
+    {
+      mediaPathForTrack: (track) => track.usbMediaPath,
+      analysisPathForTrack: (track) => track.usbAnalysisPath,
+    },
+  )
+  const pdbBuffer = buildPdb(prepared).buffer
+  const pdbDir = path.join(exportDir, 'PIONEER', 'rekordbox')
+  await fs.ensureDir(pdbDir)
+  await fs.writeFile(path.join(pdbDir, 'export.pdb'), pdbBuffer)
+
+  // Also write rekordbox XML (can be imported into rekordbox software)
   const xmlContent = generateRekordboxXml(playlists, tracks)
   await fs.writeFile(path.join(exportDir, 'rekordbox.xml'), xmlContent, 'utf-8')
 
@@ -370,7 +396,7 @@ function generateRekordboxXml(playlists, tracks) {
   tracks.forEach((track, index) => {
     const trackNum = index + 1
     const location = `file://localhost/${encodeURIComponent(track.usbRelativePath).replace(/%2F/g, '/')}`
-    xml += `    <TRACK TrackID="${trackNum}" Name="${escapeXml(track.title || '')}" Artist="${escapeXml(track.artist || '')}" Album="${escapeXml(track.album || '')}" TotalTime="${formatDuration(track.duration)}"\n`
+    xml += `    <TRACK TrackID="${trackNum}" Name="${escapeXml(track.title || '')}" Artist="${escapeXml(track.artist || '')}" Album="${escapeXml(track.album || '')}" TotalTime="${Math.round(Number(track.duration || 0))}"\n`
     if (track.bpm) {
       xml += `           Tempo="${Math.round(track.bpm)}"\n`
     }
@@ -408,14 +434,12 @@ function generateRekordboxXml(playlists, tracks) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 async function writeDenonMetadata(exportDir, playlists, tracks, format) {
-  // Engine DJ uses an SQLite database. We create a minimal one.
+  // Engine DJ uses an SQLite database. We create a structured m.db using node:sqlite.
   const dbPath = path.join(exportDir, 'Engine Library', 'Database2', 'm.db')
+  await fs.ensureDir(path.dirname(dbPath))
 
-  // If sqlite3 is available, try to create a real Engine DB
   try {
-    const sqlite3Module = await import('sqlite3')
-    const sqlite3 = sqlite3Module.default || sqlite3Module
-    await createEngineDatabase(sqlite3, dbPath, playlists, tracks)
+    await createEngineDatabase(dbPath, playlists, tracks)
   } catch (err) {
     console.warn('Could not create Engine DJ SQLite DB, falling back to metadata files:', err.message)
     // Fallback: write a JSON metadata file and standard playlists
@@ -458,47 +482,44 @@ async function writeDenonMetadata(exportDir, playlists, tracks, format) {
   }
 }
 
-function createEngineDatabase(sqlite3, dbPath, playlists, tracks) {
-  return new Promise((resolve, reject) => {
-    const db = new sqlite3.Database(dbPath)
+async function createEngineDatabase(dbPath, playlists, tracks) {
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS Track (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      path TEXT NOT NULL,
+      title TEXT,
+      artist TEXT,
+      album TEXT,
+      genre TEXT,
+      bpm REAL,
+      key TEXT,
+      duration REAL,
+      bitrate INTEGER,
+      sampleRate INTEGER,
+      comment TEXT
+    )`)
+    db.exec(`CREATE TABLE IF NOT EXISTS Playlist (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      parentId INTEGER,
+      isFolder INTEGER DEFAULT 0
+    )`)
+    db.exec(`CREATE TABLE IF NOT EXISTS PlaylistTrack (
+      playlistId INTEGER NOT NULL,
+      trackId INTEGER NOT NULL,
+      position INTEGER NOT NULL,
+      PRIMARY KEY (playlistId, trackId)
+    )`)
 
-    db.serialize(() => {
-      db.run(`CREATE TABLE IF NOT EXISTS Track (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        path TEXT NOT NULL,
-        title TEXT,
-        artist TEXT,
-        album TEXT,
-        genre TEXT,
-        bpm REAL,
-        key TEXT,
-        duration REAL,
-        bitrate INTEGER,
-        sampleRate INTEGER,
-        comment TEXT
-      )`)
-
-      db.run(`CREATE TABLE IF NOT EXISTS Playlist (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        parentId INTEGER,
-        isFolder INTEGER DEFAULT 0
-      )`)
-
-      db.run(`CREATE TABLE IF NOT EXISTS PlaylistTrack (
-        playlistId INTEGER NOT NULL,
-        trackId INTEGER NOT NULL,
-        position INTEGER NOT NULL,
-        PRIMARY KEY (playlistId, trackId)
-      )`)
-
-      const trackStmt = db.prepare(`INSERT INTO Track (path, title, artist, album, genre, bpm, key, duration)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-
-      const trackIdMap = new Map()
-
-      tracks.forEach((track, idx) => {
-        trackStmt.run(
+    const trackStmt = db.prepare(`INSERT INTO Track (path, title, artist, album, genre, bpm, key, duration)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+    const trackIdMap = new Map()
+    db.exec('BEGIN')
+    try {
+      for (const track of tracks) {
+        const res = trackStmt.run(
           track.usbRelativePath,
           track.title || '',
           track.artist || '',
@@ -507,44 +528,31 @@ function createEngineDatabase(sqlite3, dbPath, playlists, tracks) {
           track.bpm || 0,
           track.key || '',
           track.duration || 0,
-          function () {
-            trackIdMap.set(track.id, this.lastID)
-          }
         )
-      })
+        trackIdMap.set(track.id, Number(res.lastInsertRowid))
+      }
 
-      trackStmt.finalize(() => {
-        const playlistStmt = db.prepare('INSERT INTO Playlist (name, parentId, isFolder) VALUES (?, ?, ?)')
-        const plTrackStmt = db.prepare('INSERT INTO PlaylistTrack (playlistId, trackId, position) VALUES (?, ?, ?)')
+      const playlistStmt = db.prepare('INSERT INTO Playlist (name, parentId, isFolder) VALUES (?, ?, ?)')
+      const plTrackStmt = db.prepare('INSERT OR REPLACE INTO PlaylistTrack (playlistId, trackId, position) VALUES (?, ?, ?)')
+      const rootRes = playlistStmt.run('ROOT', null, 1)
+      const rootId = Number(rootRes.lastInsertRowid)
 
-        // Create root folder
-        playlistStmt.run('ROOT', null, 1, function () {
-          const rootId = this.lastID
-
-          playlists.forEach((playlist, plIdx) => {
-            playlistStmt.run(playlist.name, rootId, 0, function () {
-              const plId = this.lastID
-              playlist.tracks.forEach((track, tIdx) => {
-                const trackId = trackIdMap.get(track.id)
-                if (trackId) {
-                  plTrackStmt.run(plId, trackId, tIdx + 1)
-                }
-              })
-            })
-          })
+      for (const playlist of playlists) {
+        const plRes = playlistStmt.run(playlist.name, rootId, 0)
+        const plId = Number(plRes.lastInsertRowid)
+        ;(playlist.tracks || []).forEach((track, tIdx) => {
+          const trackId = trackIdMap.get(track.id)
+          if (trackId) plTrackStmt.run(plId, trackId, tIdx + 1)
         })
-
-        playlistStmt.finalize(() => {
-          plTrackStmt.finalize(() => {
-            db.close((err) => {
-              if (err) reject(err)
-              else resolve()
-            })
-          })
-        })
-      })
-    })
-  })
+      }
+      db.exec('COMMIT')
+    } catch (err) {
+      db.exec('ROLLBACK')
+      throw err
+    }
+  } finally {
+    db.close()
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -608,15 +616,16 @@ function generateCSV(tracks) {
   let content = 'Position,Title,Artist,Album,BPM,Key,Duration,Filename\n'
 
   tracks.forEach((track, index) => {
+    const quote = (v) => `"${sanitizeCsvCell(v).replace(/"/g, '""')}"`
     const row = [
       index + 1,
-      `"${(track.title || '').replace(/"/g, '""')}"`,
-      `"${(track.artist || '').replace(/"/g, '""')}"`,
-      `"${(track.album || '').replace(/"/g, '""')}"`,
+      quote(track.title || ''),
+      quote(track.artist || ''),
+      quote(track.album || ''),
       track.bpm || '',
       track.key || '',
       track.duration || '',
-      track.filename,
+      quote(track.filename || ''),
     ].join(',')
 
     content += `${row}\n`
@@ -632,7 +641,7 @@ function generateGenericXml(playlist, tracks) {
   content += `  <COLLECTION Entries="${tracks.length}">\n`
 
   tracks.forEach((track, index) => {
-    content += `    <TRACK TrackID="${index + 1}" Name="${escapeXml(track.title || '')}" Artist="${escapeXml(track.artist || '')}" Album="${escapeXml(track.album || '')}" TotalTime="${formatDuration(track.duration)}"\n`
+    content += `    <TRACK TrackID="${index + 1}" Name="${escapeXml(track.title || '')}" Artist="${escapeXml(track.artist || '')}" Album="${escapeXml(track.album || '')}" TotalTime="${Math.round(Number(track.duration || 0))}"\n`
     if (track.bpm) {
       content += `           Tempo="${Math.round(track.bpm)}"\n`
     }
