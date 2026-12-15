@@ -1,13 +1,22 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { HashRouter } from 'react-router-dom'
+import { BrowserRouter, HashRouter } from 'react-router-dom'
 import { Toaster } from 'react-hot-toast'
 import App from './App'
 import './styles/index.css'
 
+const isElectronDesktop = typeof window !== 'undefined' && Boolean(window.electronAPI?.isElectron)
+
+if (!isElectronDesktop && typeof window !== 'undefined' && window.location.hash.startsWith('#/')) {
+  const cleanTarget = window.location.hash.slice(1)
+  window.history.replaceState(null, '', cleanTarget)
+}
+
+const Router = isElectronDesktop ? HashRouter : BrowserRouter
+
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    <HashRouter>
+    <Router>
       <App />
       <Toaster
         position="bottom-right"
@@ -32,6 +41,6 @@ ReactDOM.createRoot(document.getElementById('root')).render(
           },
         }}
       />
-    </HashRouter>
+    </Router>
   </React.StrictMode>,
 )
