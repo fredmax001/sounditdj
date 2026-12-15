@@ -96,7 +96,7 @@ export default function LandingPage() {
           <div className="hidden md:flex items-center gap-5 text-sm font-normal">
             <a href="#features" className="text-text-secondary hover:text-text-primary transition-colors">Features</a>
             <a href="#about" className="text-text-secondary hover:text-text-primary transition-colors">About</a>
-            <a href="#pricing" className="text-text-secondary hover:text-text-primary transition-colors">Pricing</a>
+            <Link to="/pricing" className="text-text-secondary hover:text-text-primary transition-colors">Pricing</Link>
             <a href="#faq" className="text-text-secondary hover:text-text-primary transition-colors">FAQ</a>
             <Link to="/guides" className="text-text-secondary hover:text-text-primary transition-colors">Guides</Link>
             <Link to="/contact" className="text-text-secondary hover:text-text-primary transition-colors">Contact</Link>
@@ -133,7 +133,7 @@ export default function LandingPage() {
           <div className="md:hidden px-6 pb-4 pt-2 border-t border-border bg-background-primary flex flex-col gap-3 text-sm font-medium">
             <a href="#features" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Features</a>
             <a href="#about" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">About</a>
-            <a href="#pricing" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Pricing</a>
+            <Link to="/pricing" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Pricing</Link>
             <a href="#faq" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">FAQ</a>
             <Link to="/guides" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Guides</Link>
             <Link to="/contact" onClick={() => setMobileMenuOpen(false)} className="text-text-secondary hover:text-text-primary">Contact</Link>
@@ -570,6 +570,7 @@ export default function LandingPage() {
               <h4 className="font-semibold mb-4 text-sm">Product</h4>
               <div className="space-y-2 text-sm text-text-secondary">
                 <a href="#features" className="block hover:text-brand-accent transition-colors">Features</a>
+                <Link to="/pricing" className="block hover:text-brand-accent transition-colors">Pricing</Link>
                 <Link to="/download" className="block hover:text-brand-accent transition-colors">Download</Link>
                 <Link to="/guides" className="block hover:text-brand-accent transition-colors">Guides</Link>
               </div>

@@ -18,6 +18,7 @@ const Auth = lazy(() => import('@pages/Auth'))
 const AdminControlPanel = lazy(() => import('@pages/AdminControlPanel'))
 const LandingPage = lazy(() => import('@pages/LandingPage'))
 const DownloadPage = lazy(() => import('@pages/DownloadPage'))
+const PricingPage = lazy(() => import('@pages/PricingPage'))
 const VerifyEmailPage = lazy(() => import('@pages/VerifyEmailPage'))
 const AboutPage = lazy(() => import('@pages/AboutPage'))
 const FAQPage = lazy(() => import('@pages/FAQPage'))
@@ -648,7 +649,7 @@ function App() {
     return (
       <Suspense fallback={<FullScreenLoader />}><Routes>
         <Route path="/" element={<LandingPage />} />
-        <Route path="/pricing" element={<LandingPage />} />
+        <Route path="/pricing" element={<PricingPage />} />
         <Route path="/download" element={<DownloadPage />} />
         <Route path="/login" element={<Auth initialMode="login" />} />
         <Route path="/signup" element={<Auth initialMode="signup" />} />
