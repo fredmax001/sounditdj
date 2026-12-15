@@ -80,9 +80,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   loadBackupSnapshot: (filePath) => ipcRenderer.invoke('load-backup-snapshot', filePath),
   deleteBackupSnapshot: (filePath) => ipcRenderer.invoke('delete-backup-snapshot', filePath),
 
-  // Folders & External Links
+  // Folders, External Links & Web -> Desktop Callback
   openFolder: (folderType) => ipcRenderer.invoke('open-folder', folderType),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
+  consumePendingCallback: () => ipcRenderer.invoke('consume-pending-callback'),
+  onDesktopCallback: (callback) => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('desktop-callback', listener)
+    return () => ipcRenderer.removeListener('desktop-callback', listener)
+  },
 
   // Intelligent Duplicate Management & Safe Consolidation
   scanDuplicatesLocal: (payload) => ipcRenderer.invoke('scan-duplicates-local', payload),

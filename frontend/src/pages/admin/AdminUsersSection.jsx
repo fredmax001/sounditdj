@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { Search, Download, Eye, ShieldAlert, CheckCircle, Trash2, KeyRound, X } from 'lucide-react'
+import { Search, Download, Eye, ShieldAlert, CheckCircle, Trash2, KeyRound, X, Crown } from 'lucide-react'
 import toast from 'react-hot-toast'
 import adminApi from '@config/adminAxios'
 import { ConfirmModal, EmptyState, PaginationBar, Panel, StatCard, StatusBadge, formatCurrencyCents, formatDateTime, formatNumber } from './AdminUiPrimitives'
@@ -76,6 +76,14 @@ export default function AdminUsersSection({ admin, onExportCsv }) {
       } else if (type === 'reset') {
         const res = await adminApi.post(`/api/admin/users/${user.id}/reset-password`)
         toast.success(res.data?.message || 'Verification/reset triggered')
+      } else if (type === 'lifetime') {
+        await adminApi.post(`/api/admin/users/${user.id}/grant-lifetime`, {
+          notes: note?.trim() || undefined,
+        })
+        toast.success(`Lifetime Pro granted to ${user.email}`)
+        if (detailUser?.user?.id === user.id) {
+          openUserDetail(user.id)
+        }
       } else if (type === 'delete') {
         await adminApi.delete(`/api/admin/users/${user.id}`)
         toast.success('User deleted from platform')
@@ -202,6 +210,21 @@ export default function AdminUsersSection({ admin, onExportCsv }) {
                         >
                           <Eye className="w-3.5 h-3.5" />
                         </button>
+                        {(isSuper || perms.has('billing.write')) && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmState({ type: 'lifetime', user: u })}
+                            disabled={u.subscriptionTier === 'pro_lifetime'}
+                            title={u.subscriptionTier === 'pro_lifetime' ? 'Lifetime Pro already active' : 'Grant Lifetime Pro Subscription'}
+                            className={`p-1.5 rounded-lg bg-background-primary border transition-colors ${
+                              u.subscriptionTier === 'pro_lifetime'
+                                ? 'border-brand-accent/40 text-brand-accent opacity-75 cursor-default'
+                                : 'border-border hover:border-brand-accent text-text-secondary hover:text-brand-accent'
+                            }`}
+                          >
+                            <Crown className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         {(isSuper || perms.has('users.verify')) && (
                           <button
                             type="button"
@@ -290,13 +313,41 @@ export default function AdminUsersSection({ admin, onExportCsv }) {
                 </div>
 
                 <div className="p-4 rounded-xl bg-background-primary border border-border space-y-2 text-xs">
-                  <div className="font-bold text-text-primary">Subscriptions &amp; Transactions</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-bold text-text-primary">Subscriptions &amp; Transactions</div>
+                    {(isSuper || perms.has('billing.write')) && detailUser.user.subscription_tier !== 'pro_lifetime' && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmState({
+                          type: 'lifetime',
+                          user: {
+                            id: detailUser.user.id,
+                            email: detailUser.user.email,
+                            subscriptionTier: detailUser.user.subscription_tier,
+                          },
+                        })}
+                        className="px-2.5 py-1 rounded-lg bg-brand-accent text-brand-primary font-bold text-[11px] flex items-center gap-1 hover:opacity-90"
+                      >
+                        <Crown className="w-3 h-3" />
+                        <span>Grant Lifetime Pro</span>
+                      </button>
+                    )}
+                  </div>
                   {(detailUser.subscriptions || []).length === 0 ? (
                     <div className="text-text-muted font-light">Free tier — no paid subscription history.</div>
                   ) : (
                     detailUser.subscriptions.map((s) => (
-                      <div key={s.id} className="flex items-center justify-between border-b border-border/40 py-1.5">
-                        <span>{s.plan_name || s.plan_id}</span>
+                      <div key={s.id} className="flex items-center justify-between gap-2 border-b border-border/40 py-1.5">
+                        <div>
+                          <span className="font-medium text-text-primary">{s.plan_name || s.plan_id}</span>
+                          <span className="ml-2 text-[10px] font-mono text-text-muted">
+                            {s.billing_cycle === 'lifetime' || (!s.expires_at && s.status === 'active')
+                              ? 'Lifetime (Never expires)'
+                              : s.expires_at
+                                ? `Expires ${formatDateTime(s.expires_at)}`
+                                : ''}
+                          </span>
+                        </div>
                         <StatusBadge tone={s.status === 'active' ? 'success' : 'neutral'}>{s.status}</StatusBadge>
                       </div>
                     ))
@@ -339,7 +390,9 @@ export default function AdminUsersSection({ admin, onExportCsv }) {
               ? (confirmState.user?.accountStatus === 'suspended' ? 'Reactivate Account' : 'Suspend Account')
               : confirmState?.type === 'reset'
                 ? 'Send Email Verification / Reset'
-                : 'Update Verification Status'
+                : confirmState?.type === 'lifetime'
+                  ? 'Grant Lifetime Pro Subscription'
+                  : 'Update Verification Status'
         }
         message={
           confirmState?.type === 'delete'
@@ -348,12 +401,20 @@ export default function AdminUsersSection({ admin, onExportCsv }) {
               ? `Update access state for ${confirmState?.user?.email}. All changes are recorded in the audit ledger.`
               : confirmState?.type === 'reset'
                 ? `Generate a fresh confirmation token and dispatch email to ${confirmState?.user?.email}.`
-                : `Toggle verified account status for ${confirmState?.user?.email}.`
+                : confirmState?.type === 'lifetime'
+                  ? `Grant permanent, non-expiring Lifetime Pro access to ${confirmState?.user?.email}. Regular checkout stays monthly/yearly only.`
+                  : `Toggle verified account status for ${confirmState?.user?.email}.`
         }
-        requireInput={confirmState?.type === 'suspend' && confirmState?.user?.accountStatus !== 'suspended'}
-        inputLabel="Suspension Reason"
-        inputPlaceholder="Policy / billing / security note"
-        confirmLabel={confirmState?.type === 'delete' ? 'Delete Account' : 'Confirm'}
+        requireInput={(confirmState?.type === 'suspend' && confirmState?.user?.accountStatus !== 'suspended') || confirmState?.type === 'lifetime'}
+        inputLabel={confirmState?.type === 'lifetime' ? 'Grant Note (Optional)' : 'Suspension Reason'}
+        inputPlaceholder={confirmState?.type === 'lifetime' ? 'VIP / Partner / Comp access' : 'Policy / billing / security note'}
+        confirmLabel={
+          confirmState?.type === 'delete'
+            ? 'Delete Account'
+            : confirmState?.type === 'lifetime'
+              ? 'Grant Lifetime'
+              : 'Confirm'
+        }
         onCancel={() => setConfirmState(null)}
         onConfirm={executeConfirmedAction}
       />

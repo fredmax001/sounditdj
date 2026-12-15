@@ -188,6 +188,17 @@ export async function ensureAdminSchema(db) {
   `)
 
   await db.exec(`
+    CREATE TABLE IF NOT EXISTS desktop_handoff_codes (
+      code_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      purpose TEXT NOT NULL DEFAULT 'login',
+      expires_at DATETIME NOT NULL,
+      used_at DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `)
+
+  await db.exec(`
     CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit_logs(action);
     CREATE INDEX IF NOT EXISTS idx_user_subs_user ON user_subscriptions(user_id);
@@ -225,25 +236,36 @@ export async function ensureAdminSchema(db) {
       price_cents: 7900,
       billing_interval: 'year',
       storage_quota_mb: 102400,
+      is_active: 1,
       features: ['Full DJ Software & USB Export', 'Audio Format Converter', 'All DJ Library Tools', '10 Months Price (2 Months Free)'],
+    },
+    {
+      code: 'pro_lifetime',
+      name: 'Pro DJ Lifetime',
+      price_cents: 0,
+      billing_interval: 'lifetime',
+      storage_quota_mb: 102400,
+      is_active: 0,
+      features: ['Permanent Admin-Granted Pro Access', 'Full DJ Software & USB Export', 'Audio Format Converter', 'All DJ Library Tools'],
     },
   ]
 
   for (const plan of officialPlans) {
+    const activeFlag = plan.is_active === 0 ? 0 : 1
     const existingPlan = await db.prepare('SELECT id FROM subscription_plans WHERE code = ?').get(plan.code)
     if (existingPlan) {
       await db
         .prepare(
           `UPDATE subscription_plans
-           SET name = ?, price_cents = ?, billing_interval = ?, storage_quota_mb = ?, features_json = ?, is_active = 1
+           SET name = ?, price_cents = ?, billing_interval = ?, storage_quota_mb = ?, features_json = ?, is_active = ?
            WHERE code = ?`
         )
-        .run(plan.name, plan.price_cents, plan.billing_interval, plan.storage_quota_mb, JSON.stringify(plan.features), plan.code)
+        .run(plan.name, plan.price_cents, plan.billing_interval, plan.storage_quota_mb, JSON.stringify(plan.features), activeFlag, plan.code)
     } else {
       await db
         .prepare(
-          `INSERT OR IGNORE INTO subscription_plans (id, code, name, price_cents, currency, billing_interval, storage_quota_mb, features_json)
-           VALUES (?, ?, ?, ?, 'USD', ?, ?, ?)`
+          `INSERT OR IGNORE INTO subscription_plans (id, code, name, price_cents, currency, billing_interval, storage_quota_mb, features_json, is_active)
+           VALUES (?, ?, ?, ?, 'USD', ?, ?, ?, ?)`
         )
         .run(
           uuidv4(),
@@ -252,7 +274,8 @@ export async function ensureAdminSchema(db) {
           plan.price_cents,
           plan.billing_interval,
           plan.storage_quota_mb,
-          JSON.stringify(plan.features)
+          JSON.stringify(plan.features),
+          activeFlag
         )
     }
   }

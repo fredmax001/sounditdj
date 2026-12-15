@@ -17,8 +17,9 @@ export default function AdminBillingStorageSection({ admin, onExportCsv }) {
     userId: '',
     planCode: 'pro_monthly',
     status: 'active',
+    lifetime: false,
     txType: 'adjustment',
-    amountDollars: '12.00',
+    amountDollars: '7.90',
     notes: '',
   })
   const [submitting, setSubmitting] = useState(false)
@@ -59,12 +60,13 @@ export default function AdminBillingStorageSection({ admin, onExportCsv }) {
         userId: assignForm.userId.trim(),
         planCode: assignForm.planCode,
         status: assignForm.status,
+        lifetime: Boolean(assignForm.lifetime || assignForm.planCode === 'pro_lifetime'),
         txType: assignForm.txType,
         amountCents: Number.isFinite(cents) ? cents : 0,
         notes: assignForm.notes.trim() || undefined,
       })
       toast.success('Subscription and transaction ledger updated')
-      setAssignForm((f) => ({ ...f, userId: '', notes: '' }))
+      setAssignForm((f) => ({ ...f, userId: '', notes: '', lifetime: false }))
       await loadBilling()
     } catch (err) {
       toast.error(err.response?.data?.error || 'Subscription adjustment failed')
@@ -152,12 +154,27 @@ export default function AdminBillingStorageSection({ admin, onExportCsv }) {
                   />
                   <select
                     value={assignForm.planCode}
-                    onChange={(e) => setAssignForm({ ...assignForm, planCode: e.target.value })}
+                    onChange={(e) => {
+                      const nextCode = e.target.value
+                      const isLt = nextCode === 'pro_lifetime'
+                      const selected = (billing.plans || []).find((p) => p.code === nextCode)
+                      setAssignForm((f) => ({
+                        ...f,
+                        planCode: nextCode,
+                        status: isLt ? 'active' : f.status,
+                        lifetime: isLt,
+                        txType: isLt ? 'adjustment' : f.txType,
+                        amountDollars: selected ? ((Number(selected.price_cents || 0)) / 100).toFixed(2) : f.amountDollars,
+                      }))
+                    }}
                     className="px-3 py-2 rounded-lg bg-background-primary border border-border text-text-primary"
                   >
                     {(billing.plans || []).map((p) => (
                       <option key={p.code} value={p.code}>{p.name} ({p.code})</option>
                     ))}
+                    {!(billing.plans || []).some((p) => p.code === 'pro_lifetime') && (
+                      <option value="pro_lifetime">Pro DJ Lifetime (pro_lifetime)</option>
+                    )}
                   </select>
                   <select
                     value={assignForm.status}
@@ -193,6 +210,24 @@ export default function AdminBillingStorageSection({ admin, onExportCsv }) {
                     placeholder="Reason / invoice note"
                     className="sm:col-span-2 px-3 py-2 rounded-lg bg-background-primary border border-border text-text-primary"
                   />
+                  <label className="sm:col-span-2 flex items-center gap-2 text-xs text-text-secondary cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={assignForm.lifetime || assignForm.planCode === 'pro_lifetime'}
+                      onChange={(e) => {
+                        const checked = e.target.checked
+                        setAssignForm((f) => ({
+                          ...f,
+                          lifetime: checked,
+                          planCode: checked ? 'pro_lifetime' : f.planCode,
+                          status: checked ? 'active' : f.status,
+                          amountDollars: checked ? '0.00' : f.amountDollars,
+                        }))
+                      }}
+                      className="rounded border-border accent-[#E6C78A]"
+                    />
+                    <span>Permanent Lifetime Access (No expiration date — admin grant only)</span>
+                  </label>
                   <button
                     type="submit"
                     disabled={submitting}
@@ -216,7 +251,9 @@ export default function AdminBillingStorageSection({ admin, onExportCsv }) {
                     <div key={s.id} className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-background-primary border border-border">
                       <div>
                         <div className="font-bold text-text-primary">{s.user_email || s.user_id}</div>
-                        <div className="text-[11px] text-text-muted">{s.plan_name} · Expires: {formatDateTime(s.expires_at)}</div>
+                        <div className="text-[11px] text-text-muted">
+                          {s.plan_name} · {s.billing_cycle === 'lifetime' || (!s.expires_at && s.status === 'active') ? 'Lifetime (Never expires)' : `Expires: ${formatDateTime(s.expires_at)}`}
+                        </div>
                       </div>
                       <StatusBadge tone={s.status === 'active' ? 'success' : s.status === 'trial' ? 'sky' : 'warning'}>{s.status}</StatusBadge>
                     </div>

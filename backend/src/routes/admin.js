@@ -34,6 +34,7 @@ import {
   formatBytes,
 } from '../lib/adminAnalytics.js'
 import { recordAdminAudit, sanitizeFileNameOnly, toCsv } from '../lib/adminAudit.js'
+import { grantAdminSubscription } from '../lib/entitlements.js'
 import { isSmtpConfigured, sendVerificationEmail } from '../lib/mailer.js'
 
 const router = express.Router()
@@ -740,6 +741,46 @@ router.put('/users/:id/verify', requireAdminAuth, requireAdminPermission('users.
   }
 })
 
+router.post('/users/:id/grant-lifetime', requireAdminAuth, requireAdminPermission('billing.write'), async (req, res) => {
+  try {
+    const userId = req.params.id
+    assertUUID(userId, 'id')
+    const notes = assertOptionalString(req.body?.notes, 'notes', { max: 240 })
+    const db = req.app.locals.db
+
+    const granted = await grantAdminSubscription(db, {
+      userId,
+      planCode: 'pro_lifetime',
+      status: 'active',
+      lifetime: true,
+      txType: 'adjustment',
+      amountCents: 0,
+      notes,
+      adminId: req.admin.id,
+    })
+
+    await recordAdminAudit(db, req, {
+      action: 'admin_lifetime_subscription_granted',
+      targetType: 'subscription',
+      targetId: granted.subscriptionId,
+      before: { subscriptionTier: granted.user.subscription_tier },
+      after: { userId, planCode: granted.planCode, status: 'active', isLifetime: true, notes },
+    })
+
+    return res.status(201).json({
+      success: true,
+      subscriptionId: granted.subscriptionId,
+      planCode: granted.planCode,
+      isLifetime: true,
+      entitlement: granted.entitlement,
+    })
+  } catch (error) {
+    if (error instanceof ValidationError) return sendValidationError(res, error)
+    console.error('Grant lifetime subscription error:', error)
+    return res.status(error.statusCode || 500).json({ error: error.message || 'Failed to grant lifetime subscription' })
+  }
+})
+
 router.post('/users/:id/reset-password', requireAdminAuth, requireAdminPermission('users.reset_password'), async (req, res) => {
   try {
     const userId = req.params.id
@@ -1188,57 +1229,48 @@ router.post('/billing/subscriptions', requireAdminAuth, requireAdminPermission('
     const notes = assertOptionalString(req.body.notes, 'notes', { max: 240 })
     const amountCents = Number.isFinite(Number(req.body.amountCents)) ? Math.round(Number(req.body.amountCents)) : null
     const txType = assertEnum(req.body.txType || 'adjustment', 'txType', ['charge', 'adjustment', 'refund'])
+    const lifetime = Boolean(req.body.lifetime)
 
     const db = req.app.locals.db
-    const user = await db.prepare('SELECT id, email, subscription_tier FROM users WHERE id = ?').get(userId)
-    if (!user) return res.status(404).json({ error: 'User not found' })
-
-    const plan = await db.prepare('SELECT * FROM subscription_plans WHERE code = ?').get(planCode)
-    if (!plan) return res.status(404).json({ error: 'Subscription plan not found' })
-
-    const subId = uuidv4()
-    const expiresAt = status === 'active'
-      ? new Date(Date.now() + (plan.billing_interval === 'year' ? 365 : 30) * 86400000).toISOString()
-      : null
-
-    await db
-      .prepare("UPDATE user_subscriptions SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND status = 'active'")
-      .run(userId)
-
-    await db
-      .prepare(
-        `INSERT INTO user_subscriptions (id, user_id, plan_id, status, billing_cycle, expires_at, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(subId, userId, plan.id, status, plan.billing_interval, expiresAt, notes)
-
-    await db
-      .prepare('UPDATE users SET subscription_tier = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run(status === 'active' || status === 'trial' ? plan.code : 'free', userId)
-
-    const recordedAmount = amountCents !== null ? amountCents : plan.price_cents
-    if (recordedAmount > 0 || txType === 'refund') {
-      await db
-        .prepare(
-          `INSERT INTO billing_transactions (id, user_id, subscription_id, amount_cents, currency, tx_type, status, reference, recorded_by_admin_id, notes)
-           VALUES (?, ?, ?, ?, 'USD', ?, 'paid', ?, ?, ?)`
-        )
-        .run(uuidv4(), userId, subId, Math.abs(recordedAmount), txType, `ADM-${subId.slice(0, 8).toUpperCase()}`, req.admin.id, notes)
-    }
-
-    await recordAdminAudit(db, req, {
-      action: 'admin_subscription_updated',
-      targetType: 'subscription',
-      targetId: subId,
-      before: { subscriptionTier: user.subscription_tier },
-      after: { userId, planCode, status, amountCents: recordedAmount, txType, notes },
+    const granted = await grantAdminSubscription(db, {
+      userId,
+      planCode,
+      status,
+      lifetime,
+      amountCents,
+      txType,
+      notes,
+      adminId: req.admin.id,
     })
 
-    return res.status(201).json({ success: true, subscriptionId: subId, planCode, status })
+    await recordAdminAudit(db, req, {
+      action: granted.isLifetime ? 'admin_lifetime_subscription_granted' : 'admin_subscription_updated',
+      targetType: 'subscription',
+      targetId: granted.subscriptionId,
+      before: { subscriptionTier: granted.user.subscription_tier },
+      after: {
+        userId,
+        planCode: granted.planCode,
+        status,
+        isLifetime: granted.isLifetime,
+        amountCents: granted.recordedAmount,
+        txType,
+        notes,
+      },
+    })
+
+    return res.status(201).json({
+      success: true,
+      subscriptionId: granted.subscriptionId,
+      planCode: granted.planCode,
+      status,
+      isLifetime: granted.isLifetime,
+      entitlement: granted.entitlement,
+    })
   } catch (error) {
     if (error instanceof ValidationError) return sendValidationError(res, error)
     console.error('Update subscription error:', error)
-    return res.status(500).json({ error: 'Failed to update subscription' })
+    return res.status(error.statusCode || 500).json({ error: error.message || 'Failed to update subscription' })
   }
 })
 

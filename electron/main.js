@@ -160,6 +160,48 @@ function registerLocalMediaProtocol() {
 
 let mainWindow
 let activeImportCancelled = false
+let pendingDesktopCallback = null
+
+function parseDesktopCallbackUrl(rawUrl) {
+  try {
+    const str = String(rawUrl || '').trim()
+    if (!str.toLowerCase().startsWith('sounditdj://')) return null
+    const parsed = new URL(str)
+    const code = (parsed.searchParams.get('code') || '').trim()
+    const type = (parsed.searchParams.get('type') || parsed.hostname || parsed.pathname.replace(/^\/+/, '') || 'login').toLowerCase()
+    const orderId = (parsed.searchParams.get('orderId') || '').trim()
+    const planCode = (parsed.searchParams.get('planCode') || '').trim()
+    const status = (parsed.searchParams.get('status') || '').trim()
+    return {
+      url: str,
+      type: type === 'billing' || type === 'payment' ? 'billing' : 'login',
+      code,
+      orderId,
+      planCode,
+      status,
+      receivedAt: new Date().toISOString(),
+    }
+  } catch {
+    return null
+  }
+}
+
+function focusMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function dispatchDesktopCallbackUrl(rawUrl) {
+  const payload = parseDesktopCallbackUrl(rawUrl)
+  if (!payload) return
+  pendingDesktopCallback = payload
+  focusMainWindow()
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.send('desktop-callback', payload)
+  }
+}
 
 function resolveBackendPath(relPath) {
   const prodPath = path.join(__dirname, 'backend', 'src', relPath)
@@ -214,6 +256,12 @@ function createWindow() {
     }
   })
 
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (pendingDesktopCallback && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('desktop-callback', pendingDesktopCallback)
+    }
+  })
+
   mainWindow.on('closed', () => {
     mainWindow = null
   })
@@ -246,14 +294,34 @@ function createWindow() {
   })
 }
 
+if (process.defaultApp && process.argv.length >= 2) {
+  app.setAsDefaultProtocolClient('sounditdj', process.execPath, [path.resolve(process.argv[1])])
+} else {
+  app.setAsDefaultProtocolClient('sounditdj')
+}
+
+const startupCallbackArg = process.argv.find((arg) => String(arg || '').startsWith('sounditdj://'))
+if (startupCallbackArg) {
+  pendingDesktopCallback = parseDesktopCallbackUrl(startupCallbackArg)
+}
+
+app.on('open-url', (event, targetUrl) => {
+  event.preventDefault()
+  dispatchDesktopCallbackUrl(targetUrl)
+})
+
 const gotTheLock = app.requestSingleInstanceLock()
 if (!gotTheLock) {
   app.quit()
 } else {
-  app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.focus()
+  app.on('second-instance', (_event, argv) => {
+    const deepUrl = Array.isArray(argv)
+      ? argv.find((arg) => String(arg || '').startsWith('sounditdj://'))
+      : null
+    if (deepUrl) {
+      dispatchDesktopCallbackUrl(deepUrl)
+    } else {
+      focusMainWindow()
     }
   })
 }
@@ -331,6 +399,12 @@ app.on('activate', () => {
 })
 
 // ── File Dialogs & Basic FS ──────────────────────────────────────────────────
+
+ipcMain.handle('consume-pending-callback', async () => {
+  const payload = pendingDesktopCallback
+  pendingDesktopCallback = null
+  return payload
+})
 
 ipcMain.handle('select-files', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {

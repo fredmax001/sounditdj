@@ -4,6 +4,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-do
 import toast from 'react-hot-toast'
 import useAuthStore from '@store/authStore'
 import SignInScreen from '../ui/screens/SignInScreen'
+import DesktopHandoffCard from '@components/DesktopHandoffCard'
 
 const Auth = ({ initialMode = null }) => {
   const isDesktop = Boolean(window.electronAPI?.isElectron)
@@ -24,8 +25,16 @@ const Auth = ({ initialMode = null }) => {
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState('')
   const [unverifiedLoginEmail, setUnverifiedLoginEmail] = useState('')
   const [resending, setResending] = useState(false)
+  const [showDesktopHandoff, setShowDesktopHandoff] = useState(false)
 
-  const { login, register, resendVerification, isLoading, error, clearError } = useAuthStore()
+  const { login, register, resendVerification, isCloudConnected, user, isLoading, error, clearError } = useAuthStore()
+  const isDesktopCallback = searchParams.get('desktop_callback') === '1' || searchParams.get('callback') === 'desktop'
+
+  useEffect(() => {
+    if (!isDesktop && isDesktopCallback && isCloudConnected && user?.id && user.id !== 'local-offline') {
+      setShowDesktopHandoff(true)
+    }
+  }, [isDesktop, isDesktopCallback, isCloudConnected, user])
 
   useEffect(() => {
     if (isDesktop) {
@@ -80,6 +89,10 @@ const Auth = ({ initialMode = null }) => {
       }
 
       const fallback = isDesktop ? '/' : '/dashboard'
+      if (!isDesktop && isDesktopCallback) {
+        setShowDesktopHandoff(true)
+        return
+      }
       const from = location.state?.from && location.state.from !== '/auth' ? location.state.from : fallback
       navigate(from, { replace: true })
     } catch (submitError) {
@@ -124,7 +137,17 @@ const Auth = ({ initialMode = null }) => {
             </p>
           </div>
 
-          {pendingVerificationEmail ? (
+          {showDesktopHandoff ? (
+            <div className="space-y-4">
+              <DesktopHandoffCard purpose="login" autoMint autoLaunch />
+              <Link
+                to="/dashboard"
+                className="block w-full py-2.5 rounded-xl bg-background-primary border border-border hover:border-brand-accent text-xs font-bold text-text-primary text-center transition-colors"
+              >
+                Continue to Website Dashboard ({user?.email || email})
+              </Link>
+            </div>
+          ) : pendingVerificationEmail ? (
             <div className="space-y-4 text-center">
               <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
                 <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />

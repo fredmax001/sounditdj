@@ -510,13 +510,13 @@ export default function LandingPage() {
 
           <div className="grid sm:grid-cols-2 gap-6 mb-12">
             <a
-              href="/downloads/Sound It DJ 1.1.0.exe"
-              onClick={() => trackAppDownload({ platform: 'windows', filename: 'Sound It DJ 1.1.0.exe', sourcePage: '/' })}
+              href="/downloads/Sound It DJ 1.2.0.exe"
+              onClick={() => trackAppDownload({ platform: 'windows', filename: 'Sound It DJ 1.2.0.exe', sourcePage: '/' })}
               className="group p-6 bg-background-primary border border-border rounded-2xl hover:border-brand-accent transition-colors text-left flex items-start gap-4"
             >
               <Monitor className="w-10 h-10 text-brand-accent shrink-0" />
               <div>
-                <h3 className="font-semibold text-lg mb-1 group-hover:text-brand-accent transition-colors">Windows Desktop <span className="text-xs font-light text-brand-sky">v1.1.0</span></h3>
+                <h3 className="font-semibold text-lg mb-1 group-hover:text-brand-accent transition-colors">Windows Desktop <span className="text-xs font-light text-brand-sky">v1.2.0</span></h3>
                 <p className="text-sm text-text-secondary mb-3">Windows 10/11 (.exe)</p>
                 <span className="text-brand-accent text-sm font-medium flex items-center gap-1">Download <ChevronRight className="w-4 h-4" /></span>
               </div>
@@ -525,19 +525,19 @@ export default function LandingPage() {
               <div className="p-6 bg-background-primary border border-border rounded-2xl text-left flex items-start gap-4">
               <Monitor className="w-10 h-10 text-brand-accent shrink-0" />
               <div className="flex-1">
-                <h3 className="font-bold text-lg mb-1">macOS Desktop <span className="text-xs font-light text-brand-sky">v1.1.0</span></h3>
+                <h3 className="font-bold text-lg mb-1">macOS Desktop <span className="text-xs font-light text-brand-sky">v1.2.0</span></h3>
                 <p className="text-sm font-light text-text-secondary mb-4">macOS 10.15+ (Apple Silicon &amp; Intel)</p>
                 <div className="flex flex-col gap-2">
                   <a
-                    href="/downloads/Sound It DJ-1.1.0-arm64.dmg"
-                    onClick={() => trackAppDownload({ platform: 'mac-arm64', filename: 'Sound It DJ-1.1.0-arm64.dmg', sourcePage: '/' })}
+                    href="/downloads/Sound It DJ-1.2.0-arm64.dmg"
+                    onClick={() => trackAppDownload({ platform: 'mac-arm64', filename: 'Sound It DJ-1.2.0-arm64.dmg', sourcePage: '/' })}
                     className="w-full text-center py-2.5 bg-brand-accent text-brand-primary rounded-lg text-xs font-bold hover:opacity-90 transition-opacity"
                   >
                     Download Apple Silicon (.dmg)
                   </a>
                   <a
-                    href="/downloads/Sound It DJ-1.1.0.dmg"
-                    onClick={() => trackAppDownload({ platform: 'mac-x64', filename: 'Sound It DJ-1.1.0.dmg', sourcePage: '/' })}
+                    href="/downloads/Sound It DJ-1.2.0.dmg"
+                    onClick={() => trackAppDownload({ platform: 'mac-x64', filename: 'Sound It DJ-1.2.0.dmg', sourcePage: '/' })}
                     className="w-full text-center py-2.5 bg-background-secondary border border-border hover:border-brand-accent hover:text-brand-accent rounded-lg text-xs font-semibold transition-colors"
                   >
                     Download Intel Mac (.dmg)

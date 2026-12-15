@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Check, CheckCircle2, Clock, ExternalLink, Lock, RefreshCw, ShieldCheck } from 'lucide-react'
 import axios from '../config/axios.js'
 import useAuthStore from '../store/authStore.js'
+import DesktopHandoffCard, { mintDesktopCallback } from './DesktopHandoffCard.jsx'
 
 const PAYPAL_HOSTED_BUTTON_ID = 'J5FQG7GQNMSE4'
 const PAYPAL_SDK_URL =
@@ -52,8 +53,10 @@ export default function PayPalSubscribeWidget({ onActivated }) {
   const [orderIdInput, setOrderIdInput] = useState('')
   const [verifying, setVerifying] = useState(false)
   const [verifyMessage, setVerifyMessage] = useState(null)
+  const [desktopBillingHandoff, setDesktopBillingHandoff] = useState(null)
   const containerRef = useRef(null)
   const renderedRef = useRef(false)
+  const fromDesktop = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('desktop_callback') === '1'
 
   useEffect(() => {
     if (isDesktop || renderedRef.current) return undefined
@@ -102,6 +105,15 @@ export default function PayPalSubscribeWidget({ onActivated }) {
       })
       setOrderIdInput('')
       onActivated?.(data?.entitlement)
+      try {
+        const handoff = await mintDesktopCallback('billing')
+        setDesktopBillingHandoff(handoff)
+        if (handoff?.callbackUrl) {
+          window.location.href = handoff.callbackUrl
+        }
+      } catch {
+        // non-fatal if desktop callback is unavailable
+      }
     } catch (error) {
       setVerifyMessage({
         type: 'error',
@@ -267,6 +279,15 @@ export default function PayPalSubscribeWidget({ onActivated }) {
           <p className="text-xs text-[#A5B2C0]">
             Note: Sign in or create your website account first so your PayPal receipt links to your DJ profile ({entitlement?.status || 'free'}).
           </p>
+        )}
+
+        {isAuthenticated && user?.id !== 'local-offline' && (desktopBillingHandoff || entitlement?.allowed || fromDesktop) && (
+          <div className="pt-2">
+            <DesktopHandoffCard
+              purpose="billing"
+              initialData={desktopBillingHandoff}
+            />
+          </div>
         )}
       </div>
     </div>

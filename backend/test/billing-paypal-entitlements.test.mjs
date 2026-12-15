@@ -24,6 +24,7 @@ const {
   TRIAL_DAYS,
   activateVerifiedPaidSubscription,
   computeUserEntitlement,
+  grantAdminSubscription,
   grantNewUserFreeTrial,
 } = await import('../src/lib/entitlements.js')
 
@@ -65,6 +66,7 @@ try {
   assert.equal(plansRes.json?.pricing?.monthly?.priceCents, 790)
   assert.equal(plansRes.json?.pricing?.yearly?.priceCents, 7900)
   assert.equal(plansRes.json?.paypal?.hostedButtonId, 'J5FQG7GQNMSE4')
+  assert.ok(!(plansRes.json?.plans || []).some((p) => p.code === 'pro_lifetime'))
 
   // 2. Block desktop account creation
   const desktopReg = await request('/api/auth/register', {
@@ -252,7 +254,60 @@ try {
   assert.equal(statusRes.json?.entitlement?.planCode, 'pro_yearly')
   assert.ok(statusRes.json?.transactions?.length >= 2)
 
-  console.log('PayPal billing, 14-day trial, and subscription gating security checks passed')
+  // Admin grant lifetime unlocks account permanently with expiresAt=null
+  const otherToken = issueAccessToken({ id: otherUserId }, 'user')
+  const lifetimeGranted = await grantAdminSubscription(db, {
+    userId: otherUserId,
+    planCode: 'pro_lifetime',
+    status: 'active',
+    lifetime: true,
+    notes: 'Comp VIP grant',
+    adminId: 'admin-1',
+  })
+  assert.equal(lifetimeGranted.isLifetime, true)
+  assert.equal(lifetimeGranted.entitlement.allowed, true)
+  assert.equal(lifetimeGranted.entitlement.isLifetime, true)
+  assert.equal(lifetimeGranted.entitlement.planCode, 'pro_lifetime')
+  assert.equal(lifetimeGranted.entitlement.billingCycle, 'lifetime')
+  assert.equal(lifetimeGranted.entitlement.expiresAt, null)
+  const ltMixes = await request('/api/mixes', { token: otherToken })
+  assert.equal(ltMixes.status, 200)
+
+  // 9. Web-to-desktop single-use handoff callback code flow (login & billing)
+  const blockedMint = await request('/api/auth/desktop-code', {
+    method: 'POST',
+    token: webToken,
+    headers: { 'x-soundit-client': 'electron-desktop' },
+    body: { purpose: 'login' },
+  })
+  assert.equal(blockedMint.status, 403)
+
+  const mintBilling = await request('/api/auth/desktop-code', {
+    method: 'POST',
+    token: webToken,
+    body: { purpose: 'billing' },
+  })
+  assert.equal(mintBilling.status, 200)
+  assert.ok(mintBilling.json?.code)
+  assert.match(mintBilling.json?.callbackUrl || '', /^sounditdj:\/\/callback\?type=billing&code=/)
+
+  const exchangeOk = await request('/api/auth/desktop-exchange', {
+    method: 'POST',
+    body: { code: mintBilling.json.code },
+  })
+  assert.equal(exchangeOk.status, 200)
+  assert.ok(exchangeOk.json?.token)
+  assert.equal(exchangeOk.json?.purpose, 'billing')
+  assert.equal(exchangeOk.json?.entitlement?.planCode, 'pro_yearly')
+
+  // Replay of single-use code must fail (401)
+  const replayCode = await request('/api/auth/desktop-exchange', {
+    method: 'POST',
+    body: { code: mintBilling.json.code },
+  })
+  assert.equal(replayCode.status, 401)
+
+  console.log('PayPal billing, 14-day trial, desktop callback handoff, and subscription gating checks passed')
 } finally {
   server.closeAllConnections?.()
   server.close()

@@ -232,6 +232,39 @@ const useAuthStore = create((set, get) => ({
     }
   },
 
+  exchangeDesktopCode: async (rawCode) => {
+    const cleanCode = String(rawCode || '').trim()
+    if (!cleanCode) throw new Error('Desktop connect code is required')
+    set({ isLoading: true, error: null })
+    try {
+      const response = await axios.post('/api/auth/desktop-exchange', { code: cleanCode }, { timeout: 12000 })
+      const data = response.data || {}
+      if (!data.token || !data.user?.id) {
+        throw new Error('Invalid desktop handoff response')
+      }
+      try { localStorage.removeItem('soundit_offline_mode') } catch { /* ignore */ }
+      setAuthToken(data.token)
+      saveCachedUser(data.user)
+      await activateIsolatedProfile(getProfileIdForUser(data.user))
+      const entitlement = await syncElectronEntitlement(data.token, data.entitlement || data.user?.entitlement || UNSUBSCRIBED_ENTITLEMENT)
+      set({
+        user: data.user,
+        token: data.token,
+        entitlement,
+        isAuthenticated: true,
+        isCloudConnected: true,
+        isInitializing: false,
+        isLoading: false,
+        error: null,
+      })
+      return { ...data, entitlement }
+    } catch (error) {
+      const message = error.response?.data?.error || error.message || 'Desktop callback exchange failed'
+      set({ isLoading: false, error: message })
+      throw new Error(message)
+    }
+  },
+
   register: async ({ name, email, password }) => {
     set({ isLoading: true, error: null })
     try {

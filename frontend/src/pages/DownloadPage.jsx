@@ -47,7 +47,7 @@ export default function DownloadPage() {
         <div className="text-center space-y-4">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-brand-accent/10 border border-brand-accent/25 text-brand-accent text-xs font-bold uppercase tracking-wider">
             <Download className="w-3.5 h-3.5" />
-            <span>Official Desktop Releases · v1.1.0</span>
+            <span>Official Desktop Releases · v1.2.0</span>
           </div>
           <h1 className="text-4xl md:text-5xl font-bold tracking-tight">
             Download <span className="text-brand-accent">Sound It DJ</span>
@@ -71,16 +71,16 @@ export default function DownloadPage() {
             </div>
             <div className="space-y-2.5">
               <a
-                href="/downloads/Sound It DJ-1.1.0-arm64.dmg"
-                onClick={() => trackAppDownload({ platform: 'mac-arm64', filename: 'Sound It DJ-1.1.0-arm64.dmg', sourcePage: '/download' })}
+                href="/downloads/Sound It DJ-1.2.0-arm64.dmg"
+                onClick={() => trackAppDownload({ platform: 'mac-arm64', filename: 'Sound It DJ-1.2.0-arm64.dmg', sourcePage: '/download' })}
                 className="w-full py-3 px-4 rounded-xl bg-brand-accent text-brand-primary font-bold text-sm flex items-center justify-center gap-2 hover:opacity-90 transition-opacity"
               >
                 <Download className="w-4 h-4" />
                 <span>Download Apple Silicon M1–M4 (.dmg)</span>
               </a>
               <a
-                href="/downloads/Sound It DJ-1.1.0.dmg"
-                onClick={() => trackAppDownload({ platform: 'mac-x64', filename: 'Sound It DJ-1.1.0.dmg', sourcePage: '/download' })}
+                href="/downloads/Sound It DJ-1.2.0.dmg"
+                onClick={() => trackAppDownload({ platform: 'mac-x64', filename: 'Sound It DJ-1.2.0.dmg', sourcePage: '/download' })}
                 className="w-full py-3 px-4 rounded-xl bg-background-primary border border-border hover:border-brand-accent hover:text-brand-accent font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
               >
                 <Download className="w-4 h-4" />
@@ -102,8 +102,8 @@ export default function DownloadPage() {
             </div>
             <div className="space-y-2.5">
               <a
-                href="/downloads/Sound It DJ 1.1.0.exe"
-                onClick={() => trackAppDownload({ platform: 'windows', filename: 'Sound It DJ 1.1.0.exe', sourcePage: '/download' })}
+                href="/downloads/Sound It DJ 1.2.0.exe"
+                onClick={() => trackAppDownload({ platform: 'windows', filename: 'Sound It DJ 1.2.0.exe', sourcePage: '/download' })}
                 className="w-full py-3 px-4 rounded-xl bg-brand-accent text-brand-primary font-bold text-sm flex items-center justify-center gap-2 hover:opacity-90 transition-opacity"
               >
                 <Download className="w-4 h-4" />
@@ -142,10 +142,12 @@ export default function DownloadPage() {
 
         <div className="p-6 rounded-2xl bg-background-secondary border border-border space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="font-bold text-sm uppercase tracking-wider text-brand-accent">What&apos;s New in v1.1.0</h3>
+            <h3 className="font-bold text-sm uppercase tracking-wider text-brand-accent">What&apos;s New in v1.2.0</h3>
             <span className="text-xs text-emerald-400 font-semibold">Includes 14-Day Pro Free Trial ($7.90/mo or $79/yr)</span>
           </div>
           <ul className="grid sm:grid-cols-2 gap-2 text-xs text-text-secondary">
+            <li className="flex items-start gap-2"><CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /> Seamless sounditdj:// web-to-app callbacks for instant browser sign-in &amp; PayPal unlocks</li>
+            <li className="flex items-start gap-2"><CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /> One-click Local Offline ↔ Online account switcher in header &amp; Settings</li>
             <li className="flex items-start gap-2"><CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /> High-DPI 8-color spectral waveform engine with smooth Follow &amp; Static modes</li>
             <li className="flex items-start gap-2"><CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /> Official DJ platform brand logos &amp; canonical folder/playlist hierarchy</li>
             <li className="flex items-start gap-2"><CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" /> Verified Rekordbox, Engine DJ, Serato, Traktor &amp; VirtualDJ USB export engine</li>

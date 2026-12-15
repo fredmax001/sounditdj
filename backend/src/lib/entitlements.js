@@ -149,18 +149,26 @@ export async function computeUserEntitlement(db, userId) {
   })
 
   if (activePaid) {
+    const isLifetime = Boolean(
+      activePaid.billing_cycle === 'lifetime' ||
+      activePaid.billing_interval === 'lifetime' ||
+      activePaid.plan_code === 'pro_lifetime' ||
+      user.subscription_tier === 'pro_lifetime' ||
+      !activePaid.expires_at
+    )
     return {
       allowed: true,
       status: 'active',
-      tier: activePaid.plan_code || user.subscription_tier || 'pro_monthly',
-      planCode: activePaid.plan_code || 'pro_monthly',
-      planName: activePaid.plan_name || 'Pro DJ',
-      billingCycle: activePaid.billing_cycle || activePaid.billing_interval || 'month',
+      tier: isLifetime ? 'pro_lifetime' : (activePaid.plan_code || user.subscription_tier || 'pro_monthly'),
+      planCode: isLifetime ? 'pro_lifetime' : (activePaid.plan_code || 'pro_monthly'),
+      planName: isLifetime ? 'Pro DJ Lifetime' : (activePaid.plan_name || 'Pro DJ'),
+      billingCycle: isLifetime ? 'lifetime' : (activePaid.billing_cycle || activePaid.billing_interval || 'month'),
+      isLifetime,
       isTrial: false,
       trialStartedAt: user.trial_started_at || null,
       trialEndsAt: user.trial_ends_at || null,
       trialDaysRemaining: 0,
-      expiresAt: activePaid.expires_at || null,
+      expiresAt: isLifetime ? null : (activePaid.expires_at || null),
       canUseExport: true,
       canUseConvert: true,
       canUseTools: true,
@@ -334,4 +342,111 @@ export async function activateVerifiedPaidSubscription(
 
   const entitlement = await computeUserEntitlement(db, userId)
   return { alreadyProcessed: false, subscriptionId: subId, entitlement }
+}
+
+/**
+ * Admin-only helper to assign a plan (monthly, yearly, or permanent lifetime) cleanly.
+ */
+export async function grantAdminSubscription(
+  db,
+  {
+    userId,
+    planCode = 'pro_lifetime',
+    status = 'active',
+    lifetime = false,
+    amountCents = null,
+    txType = 'adjustment',
+    notes = '',
+    adminId = null,
+  }
+) {
+  const user = await db.prepare('SELECT id, email, subscription_tier FROM users WHERE id = ?').get(userId)
+  if (!user) {
+    const err = new Error('User not found')
+    err.statusCode = 404
+    throw err
+  }
+
+  let plan = await db.prepare('SELECT * FROM subscription_plans WHERE code = ?').get(planCode)
+  if (!plan && (lifetime || planCode === 'pro_lifetime')) {
+    // Fallback cleanly if an older test DB hasn't seeded pro_lifetime yet
+    plan = await db.prepare('SELECT * FROM subscription_plans ORDER BY price_cents DESC LIMIT 1').get()
+  }
+  if (!plan) {
+    const err = new Error('Subscription plan not found')
+    err.statusCode = 404
+    throw err
+  }
+
+  const isLifetimeGrant =
+    status === 'active' &&
+    (Boolean(lifetime) || planCode === 'pro_lifetime' || plan.code === 'pro_lifetime' || plan.billing_interval === 'lifetime')
+
+  const subId = uuidv4()
+  const billingCycle = isLifetimeGrant ? 'lifetime' : (status === 'trial' ? 'trial' : plan.billing_interval)
+  const expiresAt = isLifetimeGrant
+    ? null
+    : status === 'active'
+      ? new Date(Date.now() + (plan.billing_interval === 'year' ? 365 : 30) * 86400000).toISOString()
+      : status === 'trial'
+        ? new Date(Date.now() + TRIAL_DAYS * 86400000).toISOString()
+        : null
+  const tierValue = isLifetimeGrant
+    ? 'pro_lifetime'
+    : (status === 'active' || status === 'trial' ? plan.code : 'free')
+  const recordedAmount = amountCents !== null ? Math.round(Number(amountCents)) : (isLifetimeGrant ? 0 : plan.price_cents)
+  const finalNotes = notes || (isLifetimeGrant ? 'Admin granted permanent lifetime Pro subscription' : undefined)
+
+  await db.exec('BEGIN')
+  try {
+    await db
+      .prepare("UPDATE user_subscriptions SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND status IN ('active', 'trial')")
+      .run(userId)
+
+    await db
+      .prepare(
+        `INSERT INTO user_subscriptions (id, user_id, plan_id, status, billing_cycle, expires_at, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(subId, userId, plan.id, status, billingCycle, expiresAt, finalNotes || null)
+
+    await db
+      .prepare('UPDATE users SET subscription_tier = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(tierValue, userId)
+
+    if (recordedAmount > 0 || txType === 'refund' || isLifetimeGrant) {
+      await db
+        .prepare(
+          `INSERT INTO billing_transactions (id, user_id, subscription_id, amount_cents, currency, tx_type, status, reference, recorded_by_admin_id, notes)
+           VALUES (?, ?, ?, ?, 'USD', ?, 'paid', ?, ?, ?)`
+        )
+        .run(
+          uuidv4(),
+          userId,
+          subId,
+          Math.abs(recordedAmount),
+          txType,
+          `ADM-${subId.slice(0, 8).toUpperCase()}`,
+          adminId,
+          finalNotes || null
+        )
+    }
+
+    await db.exec('COMMIT')
+  } catch (err) {
+    await db.exec('ROLLBACK').catch(() => {})
+    throw err
+  }
+
+  const entitlement = await computeUserEntitlement(db, userId)
+  return {
+    subscriptionId: subId,
+    user,
+    planCode: isLifetimeGrant ? 'pro_lifetime' : plan.code,
+    status,
+    isLifetime: isLifetimeGrant,
+    expiresAt,
+    recordedAmount,
+    entitlement,
+  }
 }

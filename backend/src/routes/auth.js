@@ -13,7 +13,7 @@ import {
   revokeUserTokens,
 } from '../security/auth.js'
 import { getTrustedClientIp, logSecurityEvent } from '../security/logging.js'
-import { ValidationError, assertEmail, assertOptionalString, assertString, sendValidationError } from '../security/validation.js'
+import { ValidationError, assertEmail, assertEnum, assertOptionalString, assertString, sendValidationError } from '../security/validation.js'
 import { isSmtpConfigured, sendVerificationEmail, sendWelcomeEmail } from '../lib/mailer.js'
 import { computeUserEntitlement, grantNewUserFreeTrial } from '../lib/entitlements.js'
 
@@ -395,6 +395,115 @@ router.post('/logout', authenticateToken, (req, res) => {
   revokeUserTokens(req.user.id)
   logSecurityEvent('auth_logout', { userId: req.user.id }, req)
   res.json({ message: 'Logged out successfully' })
+})
+
+// Website-only: mint a short-lived, single-use desktop callback handoff code (never puts JWT in URL)
+router.post('/desktop-code', authenticateToken, async (req, res) => {
+  try {
+    if (String(req.headers['x-soundit-client'] || '').toLowerCase() === 'electron-desktop') {
+      return res.status(403).json({
+        error: 'Desktop handoff codes can only be issued from the Sound It DJ website.',
+        code: 'WEB_ONLY_HANDOFF',
+      })
+    }
+
+    const purpose = req.body?.purpose
+      ? assertEnum(req.body.purpose, 'purpose', ['login', 'billing'])
+      : 'login'
+
+    const db = req.app.locals.db
+    await db
+      .prepare("DELETE FROM desktop_handoff_codes WHERE expires_at < CURRENT_TIMESTAMP OR used_at IS NOT NULL")
+      .run()
+      .catch(() => {})
+
+    const rawCode = crypto.randomBytes(32).toString('hex')
+    const codeHash = crypto.createHash('sha256').update(rawCode).digest('hex')
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
+
+    await db
+      .prepare('INSERT INTO desktop_handoff_codes (code_hash, user_id, purpose, expires_at) VALUES (?, ?, ?, ?)')
+      .run(codeHash, req.user.id, purpose, expiresAt)
+
+    logSecurityEvent('auth_desktop_code_issued', { userId: req.user.id, purpose }, req)
+    res.json({
+      code: rawCode,
+      purpose,
+      expiresAt,
+      expiresInSeconds: 300,
+      callbackUrl: `sounditdj://callback?type=${encodeURIComponent(purpose)}&code=${encodeURIComponent(rawCode)}`,
+    })
+  } catch (error) {
+    if (error instanceof ValidationError) {
+      return sendValidationError(res, error)
+    }
+    console.error('Desktop code error:', error)
+    res.status(500).json({ error: 'Failed to issue desktop handoff code' })
+  }
+})
+
+// Desktop app: exchange a one-time handoff code for a real JWT + fresh server-verified entitlement
+router.post('/desktop-exchange', async (req, res) => {
+  try {
+    const rawCode = assertString(req.body?.code, 'code', { min: 32, max: 128 }).trim()
+    if (!/^[a-f0-9]+$/i.test(rawCode)) {
+      return res.status(400).json({ error: 'Invalid desktop handoff code format' })
+    }
+
+    const db = req.app.locals.db
+    const codeHash = crypto.createHash('sha256').update(rawCode.toLowerCase()).digest('hex')
+    const row = await db
+      .prepare('SELECT code_hash, user_id, purpose, expires_at, used_at FROM desktop_handoff_codes WHERE code_hash = ?')
+      .get(codeHash)
+
+    if (!row || row.used_at) {
+      return res.status(401).json({ error: 'This desktop handoff code has expired or was already used.' })
+    }
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+      return res.status(401).json({ error: 'This desktop handoff code has expired.' })
+    }
+
+    const updateRes = await db
+      .prepare('UPDATE desktop_handoff_codes SET used_at = CURRENT_TIMESTAMP WHERE code_hash = ? AND used_at IS NULL')
+      .run(codeHash)
+    if (!updateRes || Number(updateRes.changes || 0) !== 1) {
+      return res.status(401).json({ error: 'This desktop handoff code was already redeemed.' })
+    }
+
+    const user = await db
+      .prepare('SELECT id, email, name, dj_name, bio, account_status, email_verified, is_verified FROM users WHERE id = ?')
+      .get(row.user_id)
+
+    if (!user || user.account_status === 'suspended') {
+      return res.status(403).json({ error: 'Account is suspended or unavailable' })
+    }
+
+    const entitlement = await computeUserEntitlement(db, user.id)
+    const token = issueAccessToken({ id: user.id }, 'user')
+
+    logSecurityEvent('auth_desktop_code_exchanged', { userId: user.id, purpose: row.purpose }, req)
+    res.json({
+      token,
+      purpose: row.purpose || 'login',
+      entitlement,
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        djName: user.dj_name || '',
+        bio: user.bio || '',
+        accountStatus: user.account_status || 'active',
+        isVerified: Boolean(user.email_verified ?? user.is_verified),
+        entitlement,
+      },
+    })
+  } catch (error) {
+    if (error instanceof ValidationError) {
+      return sendValidationError(res, error)
+    }
+    console.error('Desktop exchange error:', error)
+    res.status(500).json({ error: 'Failed to exchange desktop callback code' })
+  }
 })
 
 export default router

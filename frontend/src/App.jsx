@@ -1,5 +1,5 @@
-import React, { Suspense, lazy, useState, useEffect, useCallback } from 'react'
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
+import React, { Suspense, lazy, useState, useEffect, useCallback, useRef } from 'react'
+import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { FolderInput } from 'lucide-react'
 import toast from 'react-hot-toast'
 
@@ -595,15 +595,48 @@ function MainApp() {
 
 function App() {
   const location = useLocation()
+  const navigate = useNavigate()
   const isAdminHost = typeof window !== 'undefined' && window.location.hostname === 'admin.sounditdj.cloud'
   const isAdminRoute = isAdminHost || location.pathname.startsWith('/admin')
 
-  const { isAuthenticated, isCloudConnected, isInitializing, initializeAuth } = useAuthStore((state) => ({
+  const { isAuthenticated, isCloudConnected, isInitializing, initializeAuth, exchangeDesktopCode, refreshEntitlement } = useAuthStore((state) => ({
     isAuthenticated: state.isAuthenticated,
     isCloudConnected: state.isCloudConnected,
     isInitializing: state.isInitializing,
     initializeAuth: state.initializeAuth,
+    exchangeDesktopCode: state.exchangeDesktopCode,
+    refreshEntitlement: state.refreshEntitlement,
   }))
+
+  const handledCallbackRef = useRef('')
+
+  const handleDesktopCallback = useCallback(async (payload) => {
+    if (!payload || typeof payload !== 'object') return
+    const key = `${payload.type || ''}:${payload.code || ''}:${payload.url || ''}:${payload.receivedAt || ''}`
+    if (handledCallbackRef.current === key) return
+    handledCallbackRef.current = key
+
+    try {
+      if (payload.code) {
+        const res = await exchangeDesktopCode(payload.code)
+        toast.success(
+          payload.type === 'billing' || res?.purpose === 'billing'
+            ? 'Payment synced from sounditdj.cloud! Pro features are now unlocked.'
+            : `Signed in as ${res?.user?.email || 'your Sound It DJ account'}!`
+        )
+        if (window.location.hash.includes('/auth')) {
+          navigate('/', { replace: true })
+        }
+        return
+      }
+      if (payload.type === 'billing') {
+        await refreshEntitlement?.()
+        toast.success('Subscription status synced from sounditdj.cloud!')
+      }
+    } catch (err) {
+      toast.error(err?.message || 'Could not complete sounditdj:// web callback')
+    }
+  }, [exchangeDesktopCode, refreshEntitlement, navigate])
 
   const isAdminAuthenticated = useAdminStore((state) => state.isAuthenticated)
   const isAdminInitializing = useAdminStore((state) => state.isInitializing)
@@ -613,6 +646,23 @@ function App() {
     initializeAuth()
     initializeAdmin()
   }, [initializeAuth, initializeAdmin])
+
+  useEffect(() => {
+    if (!window.electronAPI?.isElectron) return undefined
+    let active = true
+    window.electronAPI.consumePendingCallback?.()
+      .then((pending) => {
+        if (active && pending) handleDesktopCallback(pending)
+      })
+      .catch(() => {})
+    const unsub = window.electronAPI.onDesktopCallback?.((payload) => {
+      if (active && payload) handleDesktopCallback(payload)
+    })
+    return () => {
+      active = false
+      unsub?.()
+    }
+  }, [handleDesktopCallback])
 
   useEffect(() => {
     if (!isAdminRoute) {

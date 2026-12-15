@@ -68,7 +68,7 @@ router.get('/plans', async (req, res) => {
   try {
     const db = req.app.locals.db
     const rows = await db
-      .prepare('SELECT id, code, name, price_cents, currency, billing_interval, storage_quota_mb, features_json FROM subscription_plans WHERE is_active = 1 ORDER BY price_cents ASC')
+      .prepare("SELECT id, code, name, price_cents, currency, billing_interval, storage_quota_mb, features_json FROM subscription_plans WHERE is_active = 1 AND code != 'pro_lifetime' ORDER BY price_cents ASC")
       .all()
 
     res.json({

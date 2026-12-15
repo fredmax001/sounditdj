@@ -30,7 +30,21 @@ const SETTINGS_NAV = [
 
 export default function SettingsScreen({ initialSection = 'account' }) {
   const [section, setSection] = useState(initialSection)
-  const { user, isCloudConnected, entitlement, refreshEntitlement, logout } = useAuthStore()
+  const {
+    user,
+    isCloudConnected,
+    entitlement,
+    refreshEntitlement,
+    login,
+    logout,
+    enterOfflineLocalMode,
+    exchangeDesktopCode,
+    isLoading: authBusy,
+  } = useAuthStore()
+  const [switchEmail, setSwitchEmail] = useState('')
+  const [switchPassword, setSwitchPassword] = useState('')
+  const [switchCode, setSwitchCode] = useState('')
+  const [switchErr, setSwitchErr] = useState('')
   const tracks = useLibraryStore((s) => s.tracks)
   const playlists = useLibraryStore((s) => s.playlists)
   const folders = useLibraryStore((s) => s.folders)
@@ -161,7 +175,9 @@ export default function SettingsScreen({ initialSection = 'account' }) {
                     {entitlement?.isTrial
                       ? `14-day free trial active (${entitlement.trialDaysRemaining ?? entitlement.daysRemaining ?? 0}d left)`
                       : entitlement?.allowed
-                        ? `Active plan: ${entitlement.planCode === 'pro_yearly' ? '$79/yr' : '$7.90/mo'}`
+                        ? entitlement?.isLifetime || entitlement?.planCode === 'pro_lifetime' || entitlement?.billingCycle === 'lifetime'
+                          ? 'Active plan: Lifetime Pro (Never expires)'
+                          : `Active plan: ${entitlement.planCode === 'pro_yearly' ? '$79/yr' : '$7.90/mo'}`
                         : 'Subscribe at sounditdj.cloud ($7.90/mo or $79/yr, 14 days free)'}
                   </div>
                 </div>
@@ -170,7 +186,7 @@ export default function SettingsScreen({ initialSection = 'account' }) {
                 <button
                   type="button"
                   onClick={() => {
-                    const url = 'https://sounditdj.cloud/dashboard#billing'
+                    const url = 'https://sounditdj.cloud/dashboard?desktop_callback=1#billing'
                     if (window.electronAPI?.openExternal) window.electronAPI.openExternal(url)
                     else window.open(url, '_blank', 'noopener,noreferrer')
                   }}
@@ -178,15 +194,118 @@ export default function SettingsScreen({ initialSection = 'account' }) {
                 >
                   Manage Subscription on Website
                 </button>
-                {isCloudConnected && (
+                {isCloudConnected ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await enterOfflineLocalMode()
+                        toast.success('Switched to Offline Local Library')
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#0A1018] border border-[#1E293B] hover:border-[#E6C78A]/40 text-xs text-[#E6C78A]"
+                    >
+                      Switch to Local Offline
+                    </button>
+                    <button
+                      onClick={logout}
+                      className="px-3 py-1.5 rounded-lg bg-[#0A1018] border border-[#1E293B] hover:border-red-500/40 text-xs text-red-400"
+                    >
+                      Sign Out
+                    </button>
+                  </>
+                ) : (
                   <button
-                    onClick={logout}
-                    className="px-3 py-1.5 rounded-lg bg-[#0A1018] border border-[#1E293B] hover:border-red-500/40 text-xs text-red-400"
+                    type="button"
+                    onClick={() => {
+                      const url = 'https://sounditdj.cloud/login?desktop_callback=1'
+                      if (window.electronAPI?.openExternal) window.electronAPI.openExternal(url)
+                      else window.open(url, '_blank', 'noopener,noreferrer')
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/40 text-xs font-semibold text-[#38BDF8]"
                   >
-                    Sign Out
+                    Switch to Online via Browser
                   </button>
                 )}
               </div>
+
+              {!isCloudConnected && (
+                <div className="pt-3 border-t border-[#1E293B] space-y-2.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                    Switch from Local Mode to Online Sign In
+                  </div>
+                  {switchErr && (
+                    <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded p-2">{switchErr}</div>
+                  )}
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault()
+                      setSwitchErr('')
+                      try {
+                        await login({ email: switchEmail.trim(), password: switchPassword })
+                        setSwitchPassword('')
+                        toast.success('Switched to Online Sign In!')
+                      } catch (err) {
+                        setSwitchErr(err.message || 'Sign in failed')
+                      }
+                    }}
+                    className="grid grid-cols-1 sm:grid-cols-5 gap-2"
+                  >
+                    <input
+                      type="email"
+                      required
+                      value={switchEmail}
+                      onChange={(e) => setSwitchEmail(e.target.value)}
+                      placeholder="Email address"
+                      className="sm:col-span-2 px-3 py-1.5 rounded-lg bg-[#0A1018] border border-[#1E293B] text-xs text-[#F1F5F9] focus:outline-none focus:border-[#E6C78A]"
+                    />
+                    <input
+                      type="password"
+                      required
+                      value={switchPassword}
+                      onChange={(e) => setSwitchPassword(e.target.value)}
+                      placeholder="Password"
+                      className="sm:col-span-2 px-3 py-1.5 rounded-lg bg-[#0A1018] border border-[#1E293B] text-xs text-[#F1F5F9] focus:outline-none focus:border-[#E6C78A]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={authBusy}
+                      className="px-3 py-1.5 rounded-lg bg-[#E6C78A] hover:bg-[#f0d7a5] text-[#0A1018] text-xs font-bold disabled:opacity-50"
+                    >
+                      {authBusy ? '…' : 'Sign In'}
+                    </button>
+                  </form>
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault()
+                      if (!switchCode.trim()) return
+                      setSwitchErr('')
+                      try {
+                        const res = await exchangeDesktopCode(switchCode.trim())
+                        setSwitchCode('')
+                        toast.success(`Connected as ${res?.user?.email || 'your account'}!`)
+                      } catch (err) {
+                        setSwitchErr(err.message || 'Invalid connect code')
+                      }
+                    }}
+                    className="flex gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={switchCode}
+                      onChange={(e) => setSwitchCode(e.target.value)}
+                      placeholder="Or paste 1-time connect code from sounditdj.cloud"
+                      className="flex-1 px-3 py-1.5 rounded-lg bg-[#0A1018] border border-[#1E293B] text-xs font-mono text-[#F1F5F9] focus:outline-none focus:border-[#38BDF8]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={authBusy || !switchCode.trim()}
+                      className="px-3 py-1.5 rounded-lg bg-[#16202E] hover:bg-[#1B2738] border border-[#1E293B] text-xs font-semibold text-[#38BDF8] disabled:opacity-50"
+                    >
+                      Connect Code
+                    </button>
+                  </form>
+                </div>
+              )}
             </div>
 
             <div className="bg-[#111924] border border-[#1E293B] rounded-xl p-5 space-y-4">

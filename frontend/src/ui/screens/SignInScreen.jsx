@@ -43,7 +43,13 @@ export default function SignInScreen() {
   }, [])
 
   const openWebSignup = () => {
-    const url = 'https://sounditdj.cloud/signup'
+    const url = 'https://sounditdj.cloud/signup?desktop_callback=1'
+    if (window.electronAPI?.openExternal) window.electronAPI.openExternal(url)
+    else window.open(url, '_blank', 'noopener,noreferrer')
+  }
+
+  const openWebBrowserLogin = () => {
+    const url = 'https://sounditdj.cloud/login?desktop_callback=1'
     if (window.electronAPI?.openExternal) window.electronAPI.openExternal(url)
     else window.open(url, '_blank', 'noopener,noreferrer')
   }
@@ -137,14 +143,24 @@ export default function SignInScreen() {
             <div className="h-px flex-1 bg-[#1E293B]" />
           </div>
 
-          <button
-            type="button"
-            onClick={handleContinueOffline}
-            className="w-full py-2.5 rounded-lg bg-[#16202E] hover:bg-[#1B2738] border border-[#1E293B] text-xs font-semibold text-[#F1F5F9] flex items-center justify-center gap-2 transition-colors"
-          >
-            <HardDrive className="w-4 h-4 text-[#38BDF8]" />
-            <span>Continue Offline (Local Library)</span>
-          </button>
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={openWebBrowserLogin}
+              className="w-full py-2.5 rounded-lg bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/40 text-xs font-bold text-[#38BDF8] flex items-center justify-center gap-2 transition-colors"
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>Sign In via Browser (sounditdj.cloud)</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleContinueOffline}
+              className="w-full py-2.5 rounded-lg bg-[#16202E] hover:bg-[#1B2738] border border-[#1E293B] text-xs font-semibold text-[#F1F5F9] flex items-center justify-center gap-2 transition-colors"
+            >
+              <HardDrive className="w-4 h-4 text-[#38BDF8]" />
+              <span>Continue Offline (Local Library)</span>
+            </button>
+          </div>
 
           <div className="mt-5 text-center">
             <button

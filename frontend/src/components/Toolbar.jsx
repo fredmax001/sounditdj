@@ -10,7 +10,7 @@ function Toolbar() {
         <span className="text-[11px] font-semibold text-text-secondary tracking-wide uppercase">
           Sound It DJ
         </span>
-        <span className="text-[10px] text-text-disabled ml-1">v1.1.0</span>
+        <span className="text-[10px] text-text-disabled ml-1">v1.2.0</span>
       </div>
 
       {/* Center: Window Title */}
